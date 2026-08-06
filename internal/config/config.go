@@ -2,6 +2,7 @@ package config
 
 import (
 	"os"
+	"strings"
 
 	"github.com/joho/godotenv"
 )
@@ -20,6 +21,7 @@ type Config struct {
 	CloudinaryPreset string
 	TelegramBotToken string
 	TelegramBotName  string
+	TelegramAdminID  string
 }
 
 func Load() Config {
@@ -40,11 +42,38 @@ func Load() Config {
 		CloudinaryPreset: os.Getenv("CLOUDINARY_UPLOAD_PRESET"),
 		TelegramBotToken: os.Getenv("TELEGRAM_BOT_TOKEN"),
 		TelegramBotName:  os.Getenv("TELEGRAM_BOT_USERNAME"),
+		TelegramAdminID:  firstNonEmpty(os.Getenv("TELEGRAM_ADMIN_ID"), os.Getenv("TELEGRAM_ADMIN_CHAT_ID")),
 	}
 }
 
 func (c Config) UseTurso() bool {
 	return c.TursoURL != ""
+}
+
+// CORSOrigins parses CORS_ORIGIN (comma-separated) and always includes local + Vercel defaults.
+func (c Config) CORSOrigins() []string {
+	defaults := []string{
+		"http://localhost:3000",
+		"http://127.0.0.1:3000",
+		"https://atelier-delta-ten.vercel.app",
+	}
+	seen := map[string]bool{}
+	var out []string
+	add := func(o string) {
+		o = strings.TrimSpace(o)
+		if o == "" || seen[o] {
+			return
+		}
+		seen[o] = true
+		out = append(out, o)
+	}
+	for _, part := range strings.Split(c.CORSOrigin, ",") {
+		add(part)
+	}
+	for _, d := range defaults {
+		add(d)
+	}
+	return out
 }
 
 func getEnv(key, fallback string) string {

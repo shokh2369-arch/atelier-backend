@@ -14,12 +14,14 @@ import (
 	"github.com/shokh2369-arch/atelier/backend/internal/middleware"
 	"github.com/shokh2369-arch/atelier/backend/internal/models"
 	"github.com/shokh2369-arch/atelier/backend/internal/store"
+	"github.com/shokh2369-arch/atelier/backend/internal/telegram"
 )
 
 type API struct {
 	Store      *store.Store
 	Auth       *auth.Service
 	Cloudinary *cloudinary.Client
+	Telegram   *telegram.Client
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {
@@ -314,6 +316,7 @@ func (a *API) CreateOrder(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	go a.Telegram.NotifyNewOrder(order)
 	writeJSON(w, http.StatusCreated, order)
 }
 
@@ -386,6 +389,43 @@ func (a *API) Upload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, res)
+}
+
+// TelegramWebhook receives Bot API updates. Only the configured admin may interact.
+func (a *API) TelegramWebhook(w http.ResponseWriter, r *http.Request) {
+	var update telegram.Update
+	if err := json.NewDecoder(r.Body).Decode(&update); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid json")
+		return
+	}
+
+	// Always ack Telegram quickly; ignore non-admin traffic silently.
+	if update.Message == nil || update.Message.From == nil {
+		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+		return
+	}
+	fromID := update.Message.From.ID
+	if a.Telegram == nil || !a.Telegram.IsAdmin(fromID) {
+		writeJSON(w, http.StatusOK, map[string]bool{"ok": true, "ignored": true})
+		return
+	}
+
+	text := strings.TrimSpace(update.Message.Text)
+	switch {
+	case text == "/start", strings.HasPrefix(text, "/start "):
+		_ = a.Telegram.SendToAdmin(
+			"ATELIER admin bot tayyor.\nYangi buyurtmalar shu chatga keladi.",
+		)
+	case text == "/help":
+		_ = a.Telegram.SendToAdmin(
+			"Buyruqlar:\n/start — status\n/help — yordam\n\nFaqat admin ID qabul qilinadi.",
+		)
+	default:
+		_ = a.Telegram.SendToAdmin(
+			"Buyurtma bildirishnomalari avtomatik keladi. /help",
+		)
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
 func splitCSV(s string) []string {

@@ -17,6 +17,7 @@ import (
 	"github.com/shokh2369-arch/atelier/backend/internal/handlers"
 	mw "github.com/shokh2369-arch/atelier/backend/internal/middleware"
 	"github.com/shokh2369-arch/atelier/backend/internal/store"
+	"github.com/shokh2369-arch/atelier/backend/internal/telegram"
 )
 
 func main() {
@@ -34,6 +35,7 @@ func main() {
 
 	authSvc := auth.New(cfg.JWTSecret, cfg.AdminPassword, cfg.TelegramBotToken)
 	st := store.New(sqlDB)
+	tg := telegram.New(cfg.TelegramBotToken, cfg.TelegramAdminID)
 
 	uploadDir := filepath.Join(".", "uploads")
 	_ = os.MkdirAll(uploadDir, 0o755)
@@ -48,6 +50,7 @@ func main() {
 			Preset:    cfg.CloudinaryPreset,
 			UploadDir: uploadDir,
 		},
+		Telegram: tg,
 	}
 
 	r := chi.NewRouter()
@@ -56,7 +59,7 @@ func main() {
 	r.Use(chimw.Logger)
 	r.Use(chimw.Recoverer)
 	r.Use(cors.Handler(cors.Options{
-		AllowedOrigins:   []string{cfg.CORSOrigin, "http://127.0.0.1:3000"},
+		AllowedOrigins:   cfg.CORSOrigins(),
 		AllowedMethods:   []string{"GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"},
 		AllowedHeaders:   []string{"Accept", "Authorization", "Content-Type"},
 		AllowCredentials: true,
@@ -73,6 +76,7 @@ func main() {
 
 		r.Post("/auth/telegram", api.TelegramLogin)
 		r.Get("/auth/me", api.Me)
+		r.Post("/telegram/webhook", api.TelegramWebhook)
 
 		r.Post("/admin/login", api.AdminLogin)
 		r.Delete("/admin/logout", api.AdminLogout)
@@ -102,5 +106,10 @@ func main() {
 	addr := ":" + cfg.Port
 	fmt.Printf("ATELIER API listening on http://localhost%s\n", addr)
 	fmt.Printf("Database: %s\n", label)
+	if tg.Enabled() {
+		fmt.Printf("Telegram admin notifications → chat %d\n", tg.AdminID)
+	} else {
+		fmt.Printf("Telegram: disabled (set TELEGRAM_BOT_TOKEN + TELEGRAM_ADMIN_ID)\n")
+	}
 	log.Fatal(http.ListenAndServe(addr, r))
 }

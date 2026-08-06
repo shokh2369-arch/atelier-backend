@@ -29,3 +29,5 @@ services:
         sync: false
       - key: TELEGRAM_BOT_USERNAME
         sync: false
+      - key: TELEGRAM_ADMIN_ID
+        sync: false
