@@ -22,6 +22,7 @@ type Config struct {
 	TelegramBotToken string
 	TelegramBotName  string
 	TelegramAdminID  string
+	PublicURL        string
 }
 
 func Load() Config {
@@ -41,8 +42,12 @@ func Load() Config {
 		CloudinarySecret: os.Getenv("CLOUDINARY_API_SECRET"),
 		CloudinaryPreset: os.Getenv("CLOUDINARY_UPLOAD_PRESET"),
 		TelegramBotToken: os.Getenv("TELEGRAM_BOT_TOKEN"),
-		TelegramBotName:  os.Getenv("TELEGRAM_BOT_USERNAME"),
+		TelegramBotName:  strings.TrimPrefix(os.Getenv("TELEGRAM_BOT_USERNAME"), "@"),
 		TelegramAdminID:  firstNonEmpty(os.Getenv("TELEGRAM_ADMIN_ID"), os.Getenv("TELEGRAM_ADMIN_CHAT_ID")),
+		PublicURL: strings.TrimRight(firstNonEmpty(
+			os.Getenv("PUBLIC_URL"),
+			os.Getenv("RENDER_EXTERNAL_URL"),
+		), "/"),
 	}
 }
 

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"strconv"
 	"strings"
@@ -24,7 +25,7 @@ func New(token, adminID string) *Client {
 	return &Client{
 		Token:   strings.TrimSpace(token),
 		AdminID: id,
-		HTTP:    &http.Client{Timeout: 12 * time.Second},
+		HTTP:    &http.Client{Timeout: 15 * time.Second},
 	}
 }
 
@@ -36,18 +37,29 @@ func (c *Client) IsAdmin(telegramUserID int64) bool {
 	return c.Enabled() && telegramUserID == c.AdminID
 }
 
-// SendToAdmin sends a message only to TELEGRAM_ADMIN_ID. Never to other chats.
 func (c *Client) SendToAdmin(text string) error {
 	if !c.Enabled() {
 		return nil
 	}
-	return c.sendMessage(c.AdminID, text)
+	return c.sendMessage(c.AdminID, text, nil)
 }
 
 func (c *Client) NotifyNewOrder(order *models.Order) {
 	if c == nil || order == nil || !c.Enabled() {
 		return
 	}
+	text := formatOrderMessage(order)
+	kb := orderStatusKeyboard(order.ID)
+	if err := c.sendMessage(c.AdminID, text, kb); err != nil {
+		log.Printf("telegram notify order: %v", err)
+	}
+}
+
+func FormatOrderMessage(order *models.Order) string {
+	return formatOrderMessage(order)
+}
+
+func formatOrderMessage(order *models.Order) string {
 	var b strings.Builder
 	b.WriteString("🛒 Yangi buyurtma\n")
 	b.WriteString(fmt.Sprintf("ID: %s\n", order.ID))
@@ -67,7 +79,22 @@ func (c *Client) NotifyNewOrder(order *models.Order) {
 			it.Name, it.Quantity, it.Size, formatUzs(it.UnitPrice*int64(it.Quantity)),
 		))
 	}
-	_ = c.SendToAdmin(b.String())
+	return b.String()
+}
+
+func orderStatusKeyboard(orderID string) *InlineKeyboardMarkup {
+	mk := func(label, status string) InlineKeyboardButton {
+		return InlineKeyboardButton{
+			Text:         label,
+			CallbackData: "ord:" + orderID + ":" + status,
+		}
+	}
+	return &InlineKeyboardMarkup{
+		InlineKeyboard: [][]InlineKeyboardButton{
+			{mk("✅ Tasdiqlash", "confirmed"), mk("🚚 Yetkazish", "shipping")},
+			{mk("📦 Yetkazildi", "delivered"), mk("❌ Bekor", "cancelled")},
+		},
+	}
 }
 
 func formatUzs(n int64) string {
@@ -85,21 +112,81 @@ func formatUzs(n int64) string {
 }
 
 type sendBody struct {
-	ChatID    int64  `json:"chat_id"`
-	Text      string `json:"text"`
-	ParseMode string `json:"parse_mode,omitempty"`
+	ChatID      int64                  `json:"chat_id"`
+	Text        string                 `json:"text"`
+	ReplyMarkup *InlineKeyboardMarkup  `json:"reply_markup,omitempty"`
 }
 
-func (c *Client) sendMessage(chatID int64, text string) error {
-	// Hard guard: never message anyone except the configured admin.
+type InlineKeyboardButton struct {
+	Text         string `json:"text"`
+	CallbackData string `json:"callback_data,omitempty"`
+}
+
+type InlineKeyboardMarkup struct {
+	InlineKeyboard [][]InlineKeyboardButton `json:"inline_keyboard"`
+}
+
+func (c *Client) sendMessage(chatID int64, text string, kb *InlineKeyboardMarkup) error {
 	if chatID != c.AdminID {
 		return fmt.Errorf("refusing to send to non-admin chat %d", chatID)
 	}
-	payload, err := json.Marshal(sendBody{ChatID: chatID, Text: text})
+	payload, err := json.Marshal(sendBody{
+		ChatID:      chatID,
+		Text:        text,
+		ReplyMarkup: kb,
+	})
 	if err != nil {
 		return err
 	}
-	url := fmt.Sprintf("https://api.telegram.org/bot%s/sendMessage", c.Token)
+	return c.apiPOST("sendMessage", payload)
+}
+
+func (c *Client) AnswerCallback(callbackID, text string) error {
+	if !c.Enabled() {
+		return nil
+	}
+	payload, _ := json.Marshal(map[string]any{
+		"callback_query_id": callbackID,
+		"text":              text,
+		"show_alert":        false,
+	})
+	return c.apiPOST("answerCallbackQuery", payload)
+}
+
+func (c *Client) EditMessage(chatID int64, messageID int64, text string, kb *InlineKeyboardMarkup) error {
+	if chatID != c.AdminID {
+		return fmt.Errorf("refusing to edit non-admin chat")
+	}
+	body := map[string]any{
+		"chat_id":    chatID,
+		"message_id": messageID,
+		"text":       text,
+	}
+	if kb != nil {
+		body["reply_markup"] = kb
+	}
+	payload, _ := json.Marshal(body)
+	return c.apiPOST("editMessageText", payload)
+}
+
+func (c *Client) SetWebhook(webhookURL string) error {
+	if c == nil || c.Token == "" || webhookURL == "" {
+		return nil
+	}
+	payload, _ := json.Marshal(map[string]any{
+		"url":             webhookURL,
+		"allowed_updates": []string{"message", "callback_query"},
+		"drop_pending_updates": true,
+	})
+	if err := c.apiPOST("setWebhook", payload); err != nil {
+		return err
+	}
+	log.Printf("telegram webhook set: %s", webhookURL)
+	return nil
+}
+
+func (c *Client) apiPOST(method string, payload []byte) error {
+	url := fmt.Sprintf("https://api.telegram.org/bot%s/%s", c.Token, method)
 	req, err := http.NewRequest(http.MethodPost, url, bytes.NewReader(payload))
 	if err != nil {
 		return err
@@ -112,15 +199,31 @@ func (c *Client) sendMessage(chatID int64, text string) error {
 	defer res.Body.Close()
 	body, _ := io.ReadAll(io.LimitReader(res.Body, 4096))
 	if res.StatusCode >= 300 {
-		return fmt.Errorf("telegram sendMessage: %s — %s", res.Status, string(body))
+		return fmt.Errorf("telegram %s: %s — %s", method, res.Status, string(body))
+	}
+	var parsed struct {
+		OK          bool   `json:"ok"`
+		Description string `json:"description"`
+	}
+	_ = json.Unmarshal(body, &parsed)
+	if !parsed.OK && parsed.Description != "" {
+		return fmt.Errorf("telegram %s: %s", method, parsed.Description)
 	}
 	return nil
 }
 
 // Update is a minimal Telegram Bot API update.
 type Update struct {
-	UpdateID int64    `json:"update_id"`
-	Message  *Message `json:"message"`
+	UpdateID      int64          `json:"update_id"`
+	Message       *Message       `json:"message"`
+	CallbackQuery *CallbackQuery `json:"callback_query"`
+}
+
+type CallbackQuery struct {
+	ID      string   `json:"id"`
+	From    *User    `json:"from"`
+	Message *Message `json:"message"`
+	Data    string   `json:"data"`
 }
 
 type Message struct {
@@ -139,4 +242,13 @@ type User struct {
 type Chat struct {
 	ID   int64  `json:"id"`
 	Type string `json:"type"`
+}
+
+// ParseOrderCallback parses "ord:{orderId}:{status}".
+func ParseOrderCallback(data string) (orderID, status string, ok bool) {
+	parts := strings.SplitN(data, ":", 3)
+	if len(parts) != 3 || parts[0] != "ord" {
+		return "", "", false
+	}
+	return parts[1], parts[2], true
 }

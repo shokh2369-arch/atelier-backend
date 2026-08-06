@@ -31,3 +31,5 @@ services:
         sync: false
       - key: TELEGRAM_ADMIN_ID
         sync: false
+      - key: PUBLIC_URL
+        sync: false

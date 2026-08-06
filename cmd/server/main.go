@@ -51,6 +51,7 @@ func main() {
 			UploadDir: uploadDir,
 		},
 		Telegram: tg,
+		BotName:  cfg.TelegramBotName,
 	}
 
 	r := chi.NewRouter()
@@ -70,6 +71,7 @@ func main() {
 	r.Get("/health", api.Health)
 
 	r.Route("/api", func(r chi.Router) {
+		r.Get("/config", api.PublicConfig)
 		r.Get("/products", api.ListProducts)
 		r.Get("/products/{id}", api.GetProduct)
 		r.Get("/delivery-zones", api.ListZones)
@@ -103,11 +105,25 @@ func main() {
 	fs := http.FileServer(http.Dir(uploadDir))
 	r.Handle("/uploads/*", http.StripPrefix("/uploads/", fs))
 
+	if tg.Enabled() && cfg.PublicURL != "" {
+		webhook := cfg.PublicURL + "/api/telegram/webhook"
+		go func() {
+			if err := tg.SetWebhook(webhook); err != nil {
+				log.Printf("telegram setWebhook: %v", err)
+			} else {
+				_ = tg.SendToAdmin("ATELIER bot ulandi ✅\nBuyurtmalar shu yerga keladi.")
+			}
+		}()
+	}
+
 	addr := ":" + cfg.Port
 	fmt.Printf("ATELIER API listening on http://localhost%s\n", addr)
 	fmt.Printf("Database: %s\n", label)
 	if tg.Enabled() {
 		fmt.Printf("Telegram admin notifications → chat %d\n", tg.AdminID)
+		if cfg.PublicURL != "" {
+			fmt.Printf("Telegram webhook → %s/api/telegram/webhook\n", cfg.PublicURL)
+		}
 	} else {
 		fmt.Printf("Telegram: disabled (set TELEGRAM_BOT_TOKEN + TELEGRAM_ADMIN_ID)\n")
 	}

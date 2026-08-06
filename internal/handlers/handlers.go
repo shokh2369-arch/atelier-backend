@@ -22,6 +22,7 @@ type API struct {
 	Auth       *auth.Service
 	Cloudinary *cloudinary.Client
 	Telegram   *telegram.Client
+	BotName    string
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {
@@ -36,6 +37,13 @@ func writeError(w http.ResponseWriter, status int, msg string) {
 
 func (a *API) Health(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+}
+
+func (a *API) PublicConfig(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]any{
+		"telegramBotUsername": a.BotName,
+		"telegramLoginEnabled": a.BotName != "",
+	})
 }
 
 func (a *API) ListProducts(w http.ResponseWriter, r *http.Request) {
@@ -391,7 +399,7 @@ func (a *API) Upload(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, res)
 }
 
-// TelegramWebhook receives Bot API updates. Only the configured admin may interact.
+// TelegramWebhook receives Bot API updates. Only TELEGRAM_ADMIN_ID may interact.
 func (a *API) TelegramWebhook(w http.ResponseWriter, r *http.Request) {
 	var update telegram.Update
 	if err := json.NewDecoder(r.Body).Decode(&update); err != nil {
@@ -399,13 +407,21 @@ func (a *API) TelegramWebhook(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Always ack Telegram quickly; ignore non-admin traffic silently.
+	// Callback buttons (order status) — admin only
+	if update.CallbackQuery != nil {
+		a.handleAdminCallback(update.CallbackQuery)
+		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+		return
+	}
+
 	if update.Message == nil || update.Message.From == nil {
 		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 		return
 	}
+
 	fromID := update.Message.From.ID
 	if a.Telegram == nil || !a.Telegram.IsAdmin(fromID) {
+		// Non-admin users are ignored — bot never replies to them.
 		writeJSON(w, http.StatusOK, map[string]bool{"ok": true, "ignored": true})
 		return
 	}
@@ -414,11 +430,11 @@ func (a *API) TelegramWebhook(w http.ResponseWriter, r *http.Request) {
 	switch {
 	case text == "/start", strings.HasPrefix(text, "/start "):
 		_ = a.Telegram.SendToAdmin(
-			"ATELIER admin bot tayyor.\nYangi buyurtmalar shu chatga keladi.",
+			"ATELIER admin bot tayyor ✅\nYangi buyurtmalar shu chatga keladi.\nTugmalar orqali statusni o‘zgartiring.",
 		)
 	case text == "/help":
 		_ = a.Telegram.SendToAdmin(
-			"Buyruqlar:\n/start — status\n/help — yordam\n\nFaqat admin ID qabul qilinadi.",
+			"Buyruqlar:\n/start — status\n/help — yordam\n\nFaqat sizning Telegram ID qabul qilinadi.",
 		)
 	default:
 		_ = a.Telegram.SendToAdmin(
@@ -426,6 +442,38 @@ func (a *API) TelegramWebhook(w http.ResponseWriter, r *http.Request) {
 		)
 	}
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (a *API) handleAdminCallback(cb *telegram.CallbackQuery) {
+	if cb == nil || cb.From == nil || a.Telegram == nil {
+		return
+	}
+	if !a.Telegram.IsAdmin(cb.From.ID) {
+		_ = a.Telegram.AnswerCallback(cb.ID, "Ruxsat yo‘q")
+		return
+	}
+	orderID, status, ok := telegram.ParseOrderCallback(cb.Data)
+	if !ok {
+		_ = a.Telegram.AnswerCallback(cb.ID, "Noto‘g‘ri ma’lumot")
+		return
+	}
+	allowed := map[string]bool{
+		"confirmed": true, "shipping": true, "delivered": true, "cancelled": true,
+	}
+	if !allowed[status] {
+		_ = a.Telegram.AnswerCallback(cb.ID, "Noto‘g‘ri status")
+		return
+	}
+	if err := a.Store.UpdateOrderStatus(orderID, status); err != nil {
+		_ = a.Telegram.AnswerCallback(cb.ID, "Xato: "+err.Error())
+		return
+	}
+	order, _ := a.Store.GetOrder(orderID)
+	_ = a.Telegram.AnswerCallback(cb.ID, "Status: "+status)
+	if order != nil && cb.Message != nil && cb.Message.Chat != nil {
+		text := telegram.FormatOrderMessage(order) // need to export
+		_ = a.Telegram.EditMessage(cb.Message.Chat.ID, cb.Message.MessageID, text, nil)
+	}
 }
 
 func splitCSV(s string) []string {
