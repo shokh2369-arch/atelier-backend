@@ -1,0 +1,102 @@
+package main
+
+import (
+	"fmt"
+	"log"
+	"net/http"
+	"os"
+	"path/filepath"
+
+	"github.com/go-chi/chi/v5"
+	chimw "github.com/go-chi/chi/v5/middleware"
+	"github.com/go-chi/cors"
+	"github.com/shokh2369-arch/atelier/backend/internal/auth"
+	"github.com/shokh2369-arch/atelier/backend/internal/cloudinary"
+	"github.com/shokh2369-arch/atelier/backend/internal/config"
+	"github.com/shokh2369-arch/atelier/backend/internal/db"
+	"github.com/shokh2369-arch/atelier/backend/internal/handlers"
+	mw "github.com/shokh2369-arch/atelier/backend/internal/middleware"
+	"github.com/shokh2369-arch/atelier/backend/internal/store"
+)
+
+func main() {
+	cfg := config.Load()
+
+	sqlDB, err := db.Open(cfg.DatabasePath)
+	if err != nil {
+		log.Fatalf("db: %v", err)
+	}
+	defer sqlDB.Close()
+
+	authSvc := auth.New(cfg.JWTSecret, cfg.AdminPassword, cfg.TelegramBotToken)
+	st := store.New(sqlDB)
+
+	uploadDir := filepath.Join(".", "uploads")
+	_ = os.MkdirAll(uploadDir, 0o755)
+
+	api := &handlers.API{
+		Store: st,
+		Auth:  authSvc,
+		Cloudinary: &cloudinary.Client{
+			Cloud:     cfg.CloudinaryCloud,
+			Key:       cfg.CloudinaryKey,
+			Secret:    cfg.CloudinarySecret,
+			Preset:    cfg.CloudinaryPreset,
+			UploadDir: uploadDir,
+		},
+	}
+
+	r := chi.NewRouter()
+	r.Use(chimw.RequestID)
+	r.Use(chimw.RealIP)
+	r.Use(chimw.Logger)
+	r.Use(chimw.Recoverer)
+	r.Use(cors.Handler(cors.Options{
+		AllowedOrigins:   []string{cfg.CORSOrigin, "http://127.0.0.1:3000"},
+		AllowedMethods:   []string{"GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"},
+		AllowedHeaders:   []string{"Accept", "Authorization", "Content-Type"},
+		AllowCredentials: true,
+		MaxAge:           300,
+	}))
+	r.Use(mw.OptionalAuth(authSvc))
+
+	r.Get("/health", api.Health)
+
+	r.Route("/api", func(r chi.Router) {
+		r.Get("/products", api.ListProducts)
+		r.Get("/products/{id}", api.GetProduct)
+		r.Get("/delivery-zones", api.ListZones)
+
+		r.Post("/auth/telegram", api.TelegramLogin)
+		r.Get("/auth/me", api.Me)
+
+		r.Post("/admin/login", api.AdminLogin)
+		r.Delete("/admin/logout", api.AdminLogout)
+		r.Get("/admin/me", api.AdminMe)
+
+		r.Group(func(r chi.Router) {
+			r.Use(mw.RequireUser(authSvc))
+			r.Get("/wishlist", api.GetWishlist)
+			r.Post("/wishlist/{productId}", api.ToggleWishlist)
+			r.Post("/orders", api.CreateOrder)
+			r.Get("/orders", api.ListOrders)
+		})
+
+		r.Group(func(r chi.Router) {
+			r.Use(mw.RequireAdmin(authSvc))
+			r.Post("/products", api.UpsertProduct)
+			r.Put("/products/{id}", api.UpsertProduct)
+			r.Delete("/products/{id}", api.DeleteProduct)
+			r.Post("/upload", api.Upload)
+			r.Patch("/orders/{id}/status", api.UpdateOrderStatus)
+		})
+	})
+
+	fs := http.FileServer(http.Dir(uploadDir))
+	r.Handle("/uploads/*", http.StripPrefix("/uploads/", fs))
+
+	addr := ":" + cfg.Port
+	fmt.Printf("ATELIER API listening on http://localhost%s\n", addr)
+	fmt.Printf("SQLite (Turso-compatible): %s\n", cfg.DatabasePath)
+	log.Fatal(http.ListenAndServe(addr, r))
+}
