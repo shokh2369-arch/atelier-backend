@@ -3,13 +3,72 @@ package db
 import (
 	"database/sql"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
+	"strings"
 
+	_ "github.com/tursodatabase/libsql-client-go/libsql"
 	_ "modernc.org/sqlite"
 )
 
-func Open(path string) (*sql.DB, error) {
+type Options struct {
+	TursoURL       string
+	TursoAuthToken string
+	DatabasePath   string
+}
+
+// Open connects to Turso when TURSO_DATABASE_URL is set, otherwise local SQLite.
+func Open(opt Options) (*sql.DB, string, error) {
+	if opt.TursoURL != "" {
+		db, err := openTurso(opt.TursoURL, opt.TursoAuthToken)
+		if err != nil {
+			return nil, "", err
+		}
+		label := maskURL(opt.TursoURL)
+		if err := prepare(db); err != nil {
+			_ = db.Close()
+			return nil, "", err
+		}
+		return db, "turso:" + label, nil
+	}
+
+	db, err := openSQLite(opt.DatabasePath)
+	if err != nil {
+		return nil, "", err
+	}
+	if err := prepare(db); err != nil {
+		_ = db.Close()
+		return nil, "", err
+	}
+	return db, "sqlite:" + opt.DatabasePath, nil
+}
+
+func openTurso(rawURL, token string) (*sql.DB, error) {
+	dsn := strings.TrimSpace(rawURL)
+	if token != "" && !strings.Contains(dsn, "authToken=") {
+		sep := "?"
+		if strings.Contains(dsn, "?") {
+			sep = "&"
+		}
+		dsn = dsn + sep + "authToken=" + url.QueryEscape(token)
+	}
+
+	db, err := sql.Open("libsql", dsn)
+	if err != nil {
+		return nil, fmt.Errorf("turso open: %w", err)
+	}
+	db.SetMaxOpenConns(10)
+	db.SetMaxIdleConns(5)
+
+	if err := db.Ping(); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("turso ping: %w", err)
+	}
+	return db, nil
+}
+
+func openSQLite(path string) (*sql.DB, error) {
 	dir := filepath.Dir(path)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return nil, fmt.Errorf("create db dir: %w", err)
@@ -26,32 +85,38 @@ func Open(path string) (*sql.DB, error) {
 		_ = db.Close()
 		return nil, err
 	}
-
-	if err := migrate(db); err != nil {
-		_ = db.Close()
-		return nil, err
-	}
-
-	if err := seed(db); err != nil {
-		_ = db.Close()
-		return nil, err
-	}
-
 	return db, nil
 }
 
+func prepare(db *sql.DB) error {
+	if err := migrate(db); err != nil {
+		return fmt.Errorf("migrate: %w", err)
+	}
+	if err := seed(db); err != nil {
+		return fmt.Errorf("seed: %w", err)
+	}
+	return nil
+}
+
+func maskURL(raw string) string {
+	u, err := url.Parse(raw)
+	if err != nil || u.Host == "" {
+		return "configured"
+	}
+	return u.Host
+}
+
 func migrate(db *sql.DB) error {
-	schema := `
-CREATE TABLE IF NOT EXISTS users (
+	statements := []string{
+		`CREATE TABLE IF NOT EXISTS users (
   id TEXT PRIMARY KEY,
   telegram_id TEXT NOT NULL UNIQUE,
   name TEXT NOT NULL,
   username TEXT,
   phone TEXT,
   created_at TEXT NOT NULL DEFAULT (datetime('now'))
-);
-
-CREATE TABLE IF NOT EXISTS products (
+)`,
+		`CREATE TABLE IF NOT EXISTS products (
   id TEXT PRIMARY KEY,
   name_uz_latn TEXT NOT NULL,
   name_uz_cyrl TEXT NOT NULL,
@@ -70,18 +135,16 @@ CREATE TABLE IF NOT EXISTS products (
   in_stock INTEGER NOT NULL DEFAULT 1,
   created_at TEXT NOT NULL DEFAULT (datetime('now')),
   updated_at TEXT NOT NULL DEFAULT (datetime('now'))
-);
-
-CREATE TABLE IF NOT EXISTS wishlist (
+)`,
+		`CREATE TABLE IF NOT EXISTS wishlist (
   user_id TEXT NOT NULL,
   product_id TEXT NOT NULL,
   created_at TEXT NOT NULL DEFAULT (datetime('now')),
   PRIMARY KEY (user_id, product_id),
   FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE,
   FOREIGN KEY (product_id) REFERENCES products(id) ON DELETE CASCADE
-);
-
-CREATE TABLE IF NOT EXISTS orders (
+)`,
+		`CREATE TABLE IF NOT EXISTS orders (
   id TEXT PRIMARY KEY,
   user_id TEXT NOT NULL,
   status TEXT NOT NULL DEFAULT 'pending',
@@ -97,9 +160,8 @@ CREATE TABLE IF NOT EXISTS orders (
   total_uzs INTEGER NOT NULL,
   created_at TEXT NOT NULL DEFAULT (datetime('now')),
   FOREIGN KEY (user_id) REFERENCES users(id)
-);
-
-CREATE TABLE IF NOT EXISTS order_items (
+)`,
+		`CREATE TABLE IF NOT EXISTS order_items (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   order_id TEXT NOT NULL,
   product_id TEXT NOT NULL,
@@ -109,9 +171,8 @@ CREATE TABLE IF NOT EXISTS order_items (
   unit_price INTEGER NOT NULL,
   image TEXT NOT NULL,
   FOREIGN KEY (order_id) REFERENCES orders(id) ON DELETE CASCADE
-);
-
-CREATE TABLE IF NOT EXISTS delivery_zones (
+)`,
+		`CREATE TABLE IF NOT EXISTS delivery_zones (
   id TEXT PRIMARY KEY,
   viloyat_id TEXT NOT NULL,
   name_uz_latn TEXT NOT NULL,
@@ -119,12 +180,24 @@ CREATE TABLE IF NOT EXISTS delivery_zones (
   name_ru TEXT NOT NULL,
   fee_uzs INTEGER NOT NULL,
   eta_days TEXT NOT NULL
-);
+)`,
+		`CREATE INDEX IF NOT EXISTS idx_products_audience ON products(audience)`,
+		`CREATE INDEX IF NOT EXISTS idx_products_category ON products(category)`,
+		`CREATE INDEX IF NOT EXISTS idx_orders_user ON orders(user_id)`,
+	}
 
-CREATE INDEX IF NOT EXISTS idx_products_audience ON products(audience);
-CREATE INDEX IF NOT EXISTS idx_products_category ON products(category);
-CREATE INDEX IF NOT EXISTS idx_orders_user ON orders(user_id);
-`
-	_, err := db.Exec(schema)
-	return err
+	for _, stmt := range statements {
+		if _, err := db.Exec(stmt); err != nil {
+			return fmt.Errorf("exec %q: %w", truncate(stmt, 48), err)
+		}
+	}
+	return nil
+}
+
+func truncate(s string, n int) string {
+	s = strings.ReplaceAll(s, "\n", " ")
+	if len(s) <= n {
+		return s
+	}
+	return s[:n] + "…"
 }

@@ -2,19 +2,20 @@ package config
 
 import (
 	"os"
-	"strconv"
 
 	"github.com/joho/godotenv"
 )
 
 type Config struct {
-	Port            string
-	DatabasePath    string
-	AdminPassword   string
-	JWTSecret       string
-	CORSOrigin      string
-	CloudinaryCloud string
-	CloudinaryKey   string
+	Port             string
+	DatabasePath     string
+	TursoURL         string
+	TursoAuthToken   string
+	AdminPassword    string
+	JWTSecret        string
+	CORSOrigin       string
+	CloudinaryCloud  string
+	CloudinaryKey    string
 	CloudinarySecret string
 	CloudinaryPreset string
 	TelegramBotToken string
@@ -28,6 +29,8 @@ func Load() Config {
 	return Config{
 		Port:             getEnv("PORT", "8080"),
 		DatabasePath:     getEnv("DATABASE_PATH", "./data/atelier.db"),
+		TursoURL:         firstNonEmpty(os.Getenv("TURSO_DATABASE_URL"), os.Getenv("LIBSQL_URL")),
+		TursoAuthToken:   firstNonEmpty(os.Getenv("TURSO_AUTH_TOKEN"), os.Getenv("LIBSQL_AUTH_TOKEN")),
 		AdminPassword:    getEnv("ADMIN_PASSWORD", "change-me"),
 		JWTSecret:        getEnv("JWT_SECRET", "dev-jwt-secret-change-me"),
 		CORSOrigin:       getEnv("CORS_ORIGIN", "http://localhost:3000"),
@@ -40,6 +43,10 @@ func Load() Config {
 	}
 }
 
+func (c Config) UseTurso() bool {
+	return c.TursoURL != ""
+}
+
 func getEnv(key, fallback string) string {
 	if v := os.Getenv(key); v != "" {
 		return v
@@ -47,14 +54,11 @@ func getEnv(key, fallback string) string {
 	return fallback
 }
 
-func getEnvInt(key string, fallback int) int {
-	v := os.Getenv(key)
-	if v == "" {
-		return fallback
+func firstNonEmpty(values ...string) string {
+	for _, v := range values {
+		if v != "" {
+			return v
+		}
 	}
-	n, err := strconv.Atoi(v)
-	if err != nil {
-		return fallback
-	}
-	return n
+	return ""
 }

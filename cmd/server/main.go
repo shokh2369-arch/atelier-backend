@@ -22,7 +22,11 @@ import (
 func main() {
 	cfg := config.Load()
 
-	sqlDB, err := db.Open(cfg.DatabasePath)
+	sqlDB, label, err := db.Open(db.Options{
+		TursoURL:       cfg.TursoURL,
+		TursoAuthToken: cfg.TursoAuthToken,
+		DatabasePath:   cfg.DatabasePath,
+	})
 	if err != nil {
 		log.Fatalf("db: %v", err)
 	}
@@ -97,6 +101,6 @@ func main() {
 
 	addr := ":" + cfg.Port
 	fmt.Printf("ATELIER API listening on http://localhost%s\n", addr)
-	fmt.Printf("SQLite (Turso-compatible): %s\n", cfg.DatabasePath)
+	fmt.Printf("Database: %s\n", label)
 	log.Fatal(http.ListenAndServe(addr, r))
 }
