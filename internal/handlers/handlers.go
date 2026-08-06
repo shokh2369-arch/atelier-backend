@@ -1,6 +1,8 @@
 package handlers
 
 import (
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -23,6 +25,7 @@ type API struct {
 	Cloudinary *cloudinary.Client
 	Telegram   *telegram.Client
 	BotName    string
+	SiteURL    string
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {
@@ -41,8 +44,59 @@ func (a *API) Health(w http.ResponseWriter, r *http.Request) {
 
 func (a *API) PublicConfig(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
-		"telegramBotUsername": a.BotName,
+		"telegramBotUsername":  a.BotName,
 		"telegramLoginEnabled": a.BotName != "",
+		"loginMode":            "bot",
+	})
+}
+
+// StartBotLogin creates a one-time login session and returns a t.me deep link.
+func (a *API) StartBotLogin(w http.ResponseWriter, r *http.Request) {
+	if a.BotName == "" || a.Telegram == nil || a.Telegram.Token == "" {
+		writeError(w, http.StatusServiceUnavailable, "telegram bot not configured")
+		return
+	}
+	var b [16]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		writeError(w, http.StatusInternalServerError, "nonce error")
+		return
+	}
+	nonce := hex.EncodeToString(b[:])
+	if err := a.Store.CreateLoginSession(nonce); err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	go a.Store.CleanupLoginSessions()
+	writeJSON(w, http.StatusOK, map[string]string{
+		"nonce":    nonce,
+		"deepLink": fmt.Sprintf("https://t.me/%s?start=lg_%s", a.BotName, nonce),
+	})
+}
+
+// PollBotLogin returns token once the user pressed Start in Telegram.
+func (a *API) PollBotLogin(w http.ResponseWriter, r *http.Request) {
+	nonce := strings.TrimSpace(r.URL.Query().Get("nonce"))
+	if nonce == "" {
+		writeError(w, http.StatusBadRequest, "nonce required")
+		return
+	}
+	session, err := a.Store.GetLoginSession(nonce)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if session == nil {
+		writeError(w, http.StatusNotFound, "session expired")
+		return
+	}
+	if !session.Completed || session.Token == "" || session.User == nil {
+		writeJSON(w, http.StatusOK, map[string]any{"ok": false, "pending": true})
+		return
+	}
+	writeJSON(w, http.StatusOK, models.AuthResponse{
+		OK:    true,
+		Token: session.Token,
+		User:  session.User,
 	})
 }
 
@@ -399,7 +453,7 @@ func (a *API) Upload(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, res)
 }
 
-// TelegramWebhook receives Bot API updates. Only TELEGRAM_ADMIN_ID may interact.
+// TelegramWebhook: login deep-links for any user; admin-only for orders/commands.
 func (a *API) TelegramWebhook(w http.ResponseWriter, r *http.Request) {
 	var update telegram.Update
 	if err := json.NewDecoder(r.Body).Decode(&update); err != nil {
@@ -407,7 +461,6 @@ func (a *API) TelegramWebhook(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Callback buttons (order status) — admin only
 	if update.CallbackQuery != nil {
 		a.handleAdminCallback(update.CallbackQuery)
 		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
@@ -419,14 +472,28 @@ func (a *API) TelegramWebhook(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	fromID := update.Message.From.ID
-	if a.Telegram == nil || !a.Telegram.IsAdmin(fromID) {
-		// Non-admin users are ignored — bot never replies to them.
+	from := update.Message.From
+	text := strings.TrimSpace(update.Message.Text)
+	chatID := from.ID
+	if update.Message.Chat != nil {
+		chatID = update.Message.Chat.ID
+	}
+
+	// Website login: /start lg_<nonce> — allowed for every user
+	if strings.HasPrefix(text, "/start lg_") {
+		nonce := strings.TrimSpace(strings.TrimPrefix(text, "/start lg_"))
+		a.completeBotLogin(chatID, from, nonce)
+		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+		return
+	}
+
+	isAdmin := a.Telegram != nil && a.Telegram.IsAdmin(from.ID)
+	if !isAdmin {
+		// Non-admin, non-login traffic — ignore (no reply).
 		writeJSON(w, http.StatusOK, map[string]bool{"ok": true, "ignored": true})
 		return
 	}
 
-	text := strings.TrimSpace(update.Message.Text)
 	switch {
 	case text == "/start", strings.HasPrefix(text, "/start "):
 		_ = a.Telegram.SendToAdmin(
@@ -434,7 +501,7 @@ func (a *API) TelegramWebhook(w http.ResponseWriter, r *http.Request) {
 		)
 	case text == "/help":
 		_ = a.Telegram.SendToAdmin(
-			"Buyruqlar:\n/start — status\n/help — yordam\n\nFaqat sizning Telegram ID qabul qilinadi.",
+			"Buyruqlar:\n/start — status\n/help — yordam\n\nBuyurtma tugmalari faqat sizga yuboriladi.",
 		)
 	default:
 		_ = a.Telegram.SendToAdmin(
@@ -442,6 +509,48 @@ func (a *API) TelegramWebhook(w http.ResponseWriter, r *http.Request) {
 		)
 	}
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (a *API) completeBotLogin(chatID int64, from *telegram.User, nonce string) {
+	if nonce == "" || from == nil || a.Telegram == nil {
+		return
+	}
+	tgID := strconv.FormatInt(from.ID, 10)
+	name := strings.TrimSpace(from.FirstName)
+	user, err := a.Store.GetUserByTelegram(tgID)
+	if err != nil {
+		_ = a.Telegram.SendToChat(chatID, "Xato: "+err.Error())
+		return
+	}
+	if user == nil {
+		user = &models.User{
+			ID:         fmt.Sprintf("tg-%s", tgID),
+			TelegramID: tgID,
+			Name:       name,
+			Username:   from.Username,
+		}
+	} else {
+		user.Name = name
+		user.Username = from.Username
+	}
+	if err := a.Store.UpsertUser(*user); err != nil {
+		_ = a.Telegram.SendToChat(chatID, "Xato: "+err.Error())
+		return
+	}
+	token, err := a.Auth.IssueUserToken(*user)
+	if err != nil {
+		_ = a.Telegram.SendToChat(chatID, "Xato: "+err.Error())
+		return
+	}
+	if err := a.Store.CompleteLoginSession(nonce, token, *user); err != nil {
+		_ = a.Telegram.SendToChat(chatID, "Sessiya topilmadi yoki muddati o‘tgan. Saytdan qayta urinib ko‘ring.")
+		return
+	}
+	site := a.SiteURL
+	if site == "" {
+		site = "https://atelier-delta-ten.vercel.app"
+	}
+	_ = a.Telegram.SendToChat(chatID, "✅ Kirish muvaffaqiyatli!\nSaytga qayting — akkauntingiz ochiladi.\n\n"+site+"/account")
 }
 
 func (a *API) handleAdminCallback(cb *telegram.CallbackQuery) {

@@ -44,6 +44,33 @@ func (c *Client) SendToAdmin(text string) error {
 	return c.sendMessage(c.AdminID, text, nil)
 }
 
+// SendToChat sends a message to any chat (used for user login confirmation).
+func (c *Client) SendToChat(chatID int64, text string) error {
+	if c == nil || c.Token == "" {
+		return nil
+	}
+	return c.sendMessageAny(chatID, text, nil)
+}
+
+func (c *Client) sendMessage(chatID int64, text string, kb *InlineKeyboardMarkup) error {
+	if chatID != c.AdminID {
+		return fmt.Errorf("refusing to send to non-admin chat %d", chatID)
+	}
+	return c.sendMessageAny(chatID, text, kb)
+}
+
+func (c *Client) sendMessageAny(chatID int64, text string, kb *InlineKeyboardMarkup) error {
+	payload, err := json.Marshal(sendBody{
+		ChatID:      chatID,
+		Text:        text,
+		ReplyMarkup: kb,
+	})
+	if err != nil {
+		return err
+	}
+	return c.apiPOST("sendMessage", payload)
+}
+
 func (c *Client) NotifyNewOrder(order *models.Order) {
 	if c == nil || order == nil || !c.Enabled() {
 		return
@@ -124,21 +151,6 @@ type InlineKeyboardButton struct {
 
 type InlineKeyboardMarkup struct {
 	InlineKeyboard [][]InlineKeyboardButton `json:"inline_keyboard"`
-}
-
-func (c *Client) sendMessage(chatID int64, text string, kb *InlineKeyboardMarkup) error {
-	if chatID != c.AdminID {
-		return fmt.Errorf("refusing to send to non-admin chat %d", chatID)
-	}
-	payload, err := json.Marshal(sendBody{
-		ChatID:      chatID,
-		Text:        text,
-		ReplyMarkup: kb,
-	})
-	if err != nil {
-		return err
-	}
-	return c.apiPOST("sendMessage", payload)
 }
 
 func (c *Client) AnswerCallback(callbackID, text string) error {

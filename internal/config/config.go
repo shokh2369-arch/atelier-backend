@@ -23,6 +23,7 @@ type Config struct {
 	TelegramBotName  string
 	TelegramAdminID  string
 	PublicURL        string
+	FrontendURL      string
 }
 
 func Load() Config {
@@ -47,6 +48,10 @@ func Load() Config {
 		PublicURL: strings.TrimRight(firstNonEmpty(
 			os.Getenv("PUBLIC_URL"),
 			os.Getenv("RENDER_EXTERNAL_URL"),
+		), "/"),
+		FrontendURL: strings.TrimRight(firstNonEmpty(
+			os.Getenv("FRONTEND_URL"),
+			"https://atelier-delta-ten.vercel.app",
 		), "/"),
 	}
 }

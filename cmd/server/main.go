@@ -52,6 +52,7 @@ func main() {
 		},
 		Telegram: tg,
 		BotName:  cfg.TelegramBotName,
+		SiteURL:  cfg.FrontendURL,
 	}
 
 	r := chi.NewRouter()
@@ -77,6 +78,8 @@ func main() {
 		r.Get("/delivery-zones", api.ListZones)
 
 		r.Post("/auth/telegram", api.TelegramLogin)
+		r.Post("/auth/telegram/start", api.StartBotLogin)
+		r.Get("/auth/telegram/status", api.PollBotLogin)
 		r.Get("/auth/me", api.Me)
 		r.Post("/telegram/webhook", api.TelegramWebhook)
 
@@ -105,12 +108,12 @@ func main() {
 	fs := http.FileServer(http.Dir(uploadDir))
 	r.Handle("/uploads/*", http.StripPrefix("/uploads/", fs))
 
-	if tg.Enabled() && cfg.PublicURL != "" {
+	if cfg.TelegramBotToken != "" && cfg.PublicURL != "" {
 		webhook := cfg.PublicURL + "/api/telegram/webhook"
 		go func() {
 			if err := tg.SetWebhook(webhook); err != nil {
 				log.Printf("telegram setWebhook: %v", err)
-			} else {
+			} else if tg.Enabled() {
 				_ = tg.SendToAdmin("ATELIER bot ulandi ✅\nBuyurtmalar shu yerga keladi.")
 			}
 		}()
@@ -119,13 +122,16 @@ func main() {
 	addr := ":" + cfg.Port
 	fmt.Printf("ATELIER API listening on http://localhost%s\n", addr)
 	fmt.Printf("Database: %s\n", label)
-	if tg.Enabled() {
-		fmt.Printf("Telegram admin notifications → chat %d\n", tg.AdminID)
+	if cfg.TelegramBotToken != "" {
+		fmt.Printf("Telegram bot: @%s\n", cfg.TelegramBotName)
+		if tg.Enabled() {
+			fmt.Printf("Telegram admin notifications → chat %d\n", tg.AdminID)
+		}
 		if cfg.PublicURL != "" {
 			fmt.Printf("Telegram webhook → %s/api/telegram/webhook\n", cfg.PublicURL)
 		}
 	} else {
-		fmt.Printf("Telegram: disabled (set TELEGRAM_BOT_TOKEN + TELEGRAM_ADMIN_ID)\n")
+		fmt.Printf("Telegram: disabled (set TELEGRAM_BOT_TOKEN)\n")
 	}
 	log.Fatal(http.ListenAndServe(addr, r))
 }

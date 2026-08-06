@@ -455,3 +455,64 @@ func (s *Store) UpdateOrderStatus(id, status string) error {
 	_, err := s.DB.Exec(`UPDATE orders SET status = ? WHERE id = ?`, status, id)
 	return err
 }
+
+func (s *Store) CreateLoginSession(nonce string) error {
+	_, err := s.DB.Exec(`INSERT INTO login_sessions (nonce) VALUES (?)`, nonce)
+	return err
+}
+
+func (s *Store) CompleteLoginSession(nonce, token string, user models.User) error {
+	raw, err := json.Marshal(user)
+	if err != nil {
+		return err
+	}
+	res, err := s.DB.Exec(`
+UPDATE login_sessions
+SET token = ?, user_json = ?, completed_at = datetime('now')
+WHERE nonce = ? AND completed_at IS NULL`, token, string(raw), nonce)
+	if err != nil {
+		return err
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return fmt.Errorf("login session not found or already used")
+	}
+	return nil
+}
+
+type LoginSession struct {
+	Nonce     string
+	Token     string
+	User      *models.User
+	Completed bool
+}
+
+func (s *Store) GetLoginSession(nonce string) (*LoginSession, error) {
+	var token, userJSON sql.NullString
+	var completed sql.NullString
+	err := s.DB.QueryRow(`
+SELECT token, user_json, completed_at FROM login_sessions
+WHERE nonce = ? AND created_at > datetime('now', '-10 minutes')`, nonce,
+	).Scan(&token, &userJSON, &completed)
+	if err == sql.ErrNoRows {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	out := &LoginSession{Nonce: nonce, Completed: completed.Valid}
+	if token.Valid {
+		out.Token = token.String
+	}
+	if userJSON.Valid && userJSON.String != "" {
+		var u models.User
+		if err := json.Unmarshal([]byte(userJSON.String), &u); err == nil {
+			out.User = &u
+		}
+	}
+	return out, nil
+}
+
+func (s *Store) CleanupLoginSessions() {
+	_, _ = s.DB.Exec(`DELETE FROM login_sessions WHERE created_at < datetime('now', '-1 day')`)
+}

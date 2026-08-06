@@ -181,6 +181,13 @@ func migrate(db *sql.DB) error {
   fee_uzs INTEGER NOT NULL,
   eta_days TEXT NOT NULL
 )`,
+		`CREATE TABLE IF NOT EXISTS login_sessions (
+  nonce TEXT PRIMARY KEY,
+  token TEXT,
+  user_json TEXT,
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  completed_at TEXT
+)`,
 		`CREATE INDEX IF NOT EXISTS idx_products_audience ON products(audience)`,
 		`CREATE INDEX IF NOT EXISTS idx_products_category ON products(category)`,
 		`CREATE INDEX IF NOT EXISTS idx_orders_user ON orders(user_id)`,
