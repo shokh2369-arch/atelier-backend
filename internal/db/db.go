@@ -198,7 +198,46 @@ func migrate(db *sql.DB) error {
 			return fmt.Errorf("exec %q: %w", truncate(stmt, 48), err)
 		}
 	}
+	// Additive migrations for existing databases.
+	if err := ensureColumn(db, "orders", "updated_at", "TEXT"); err != nil {
+		return err
+	}
+	if _, err := db.Exec(`CREATE INDEX IF NOT EXISTS idx_orders_status ON orders(status)`); err != nil {
+		return err
+	}
+	if _, err := db.Exec(`CREATE INDEX IF NOT EXISTS idx_orders_created ON orders(created_at)`); err != nil {
+		return err
+	}
 	return nil
+}
+
+// ensureColumn adds a column when it is missing (SQLite has no IF NOT EXISTS for columns).
+func ensureColumn(db *sql.DB, table, column, ddl string) error {
+	rows, err := db.Query(fmt.Sprintf(`PRAGMA table_info(%s)`, table))
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var (
+			cid       int
+			name, typ string
+			notnull   int
+			dflt      sql.NullString
+			pk        int
+		)
+		if err := rows.Scan(&cid, &name, &typ, &notnull, &dflt, &pk); err != nil {
+			return err
+		}
+		if strings.EqualFold(name, column) {
+			return nil
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	_, err = db.Exec(fmt.Sprintf(`ALTER TABLE %s ADD COLUMN %s %s`, table, column, ddl))
+	return err
 }
 
 func truncate(s string, n int) string {

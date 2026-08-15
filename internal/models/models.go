@@ -56,16 +56,65 @@ type OrderItem struct {
 	Image     string `json:"image"`
 }
 
+// OrderCustomer is the Telegram identity behind an order (admin views only).
+type OrderCustomer struct {
+	Name       string `json:"name"`
+	Username   string `json:"username,omitempty"`
+	TelegramID string `json:"telegramId,omitempty"`
+}
+
 type Order struct {
-	ID             string      `json:"id"`
-	UserID         string      `json:"userId,omitempty"`
-	CreatedAt      time.Time   `json:"createdAt"`
-	Status         string      `json:"status"`
-	Items          []OrderItem `json:"items"`
-	Address        Address     `json:"address"`
-	SubtotalUzs    int64       `json:"subtotalUzs"`
-	DeliveryFeeUzs int64       `json:"deliveryFeeUzs"`
-	TotalUzs       int64       `json:"totalUzs"`
+	ID             string         `json:"id"`
+	UserID         string         `json:"userId,omitempty"`
+	CreatedAt      time.Time      `json:"createdAt"`
+	UpdatedAt      time.Time      `json:"updatedAt"`
+	Status         string         `json:"status"`
+	Items          []OrderItem    `json:"items"`
+	Address        Address        `json:"address"`
+	SubtotalUzs    int64          `json:"subtotalUzs"`
+	DeliveryFeeUzs int64          `json:"deliveryFeeUzs"`
+	TotalUzs       int64          `json:"totalUzs"`
+	Customer       *OrderCustomer `json:"customer,omitempty"`
+}
+
+// OrderStats powers the admin dashboard strip.
+type OrderStats struct {
+	Total      int   `json:"total"`
+	Pending    int   `json:"pending"`
+	Confirmed  int   `json:"confirmed"`
+	Shipping   int   `json:"shipping"`
+	Delivered  int   `json:"delivered"`
+	Cancelled  int   `json:"cancelled"`
+	Today      int   `json:"today"`
+	RevenueUzs int64 `json:"revenueUzs"` // delivered orders
+	Products   int   `json:"products"`
+	Customers  int   `json:"customers"`
+}
+
+// OrderFilters for the admin order list.
+type OrderFilters struct {
+	Status string
+	Query  string
+	Limit  int
+	Offset int
+}
+
+type OrderPage struct {
+	Orders []Order `json:"orders"`
+	Total  int     `json:"total"`
+	Limit  int     `json:"limit"`
+	Offset int     `json:"offset"`
+}
+
+var OrderStatuses = []string{"pending", "confirmed", "shipping", "delivered", "cancelled"}
+
+func ValidOrderStatus(s string) bool {
+	for _, v := range OrderStatuses {
+		if v == s {
+			return true
+		}
+	}
+	return false
 }
 
 type DeliveryZone struct {
@@ -77,17 +126,17 @@ type DeliveryZone struct {
 }
 
 type ProductFilters struct {
-	Audience  string
-	Category  string
-	Query     string
-	MinPrice  *int64
-	MaxPrice  *int64
-	OnSale    bool
-	Sizes     []string
-	Colors    []string
-	Sort      string
-	Limit     int
-	Offset    int
+	Audience string
+	Category string
+	Query    string
+	MinPrice *int64
+	MaxPrice *int64
+	OnSale   bool
+	Sizes    []string
+	Colors   []string
+	Sort     string
+	Limit    int
+	Offset   int
 }
 
 type CreateOrderRequest struct {

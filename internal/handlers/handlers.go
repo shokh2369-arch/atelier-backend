@@ -2,6 +2,7 @@ package handlers
 
 import (
 	"crypto/rand"
+	"database/sql"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -140,11 +141,23 @@ func (a *API) ListProducts(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *API) GetProduct(w http.ResponseWriter, r *http.Request) {
-	id := chi.URLParam(r, "id")
+	id := strings.TrimSpace(chi.URLParam(r, "id"))
 	p, err := a.Store.GetProduct(id)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
+	}
+	if p == nil {
+		// Shared links sometimes arrive with text glued on ("p-123 300 000 soʻm").
+		if token := strings.FieldsFunc(id, func(r rune) bool {
+			return r == ' ' || r == '\u00a0' || r == '\u202f' || r == '\n' || r == '\t'
+		}); len(token) > 1 {
+			p, err = a.Store.GetProduct(token[0])
+			if err != nil {
+				writeError(w, http.StatusInternalServerError, err.Error())
+				return
+			}
+		}
 	}
 	if p == nil {
 		writeError(w, http.StatusNotFound, "not found")
@@ -367,11 +380,50 @@ func (a *API) CreateOrder(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "empty cart")
 		return
 	}
+	if strings.TrimSpace(req.Address.FullName) == "" || strings.TrimSpace(req.Address.Phone) == "" ||
+		strings.TrimSpace(req.Address.City) == "" || strings.TrimSpace(req.Address.Street) == "" {
+		writeError(w, http.StatusBadRequest, "address incomplete")
+		return
+	}
 	zone, err := a.Store.GetZone(req.Address.ZoneID)
 	if err != nil || zone == nil {
 		writeError(w, http.StatusBadRequest, "invalid delivery zone")
 		return
 	}
+	// Never trust client-side prices: re-price every line from the catalog.
+	var subtotal int64
+	for i := range req.Items {
+		it := &req.Items[i]
+		if it.Quantity <= 0 {
+			writeError(w, http.StatusBadRequest, "invalid quantity")
+			return
+		}
+		if it.Quantity > 50 {
+			it.Quantity = 50
+		}
+		p, err := a.Store.GetProduct(it.ProductID)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		if p == nil {
+			writeError(w, http.StatusBadRequest, "product not found: "+it.ProductID)
+			return
+		}
+		if !p.InStock {
+			writeError(w, http.StatusConflict, "product sold out: "+it.ProductID)
+			return
+		}
+		it.UnitPrice = finalPrice(p.Price, p.DiscountPercent)
+		if strings.TrimSpace(it.Name) == "" {
+			it.Name = p.Name.UzLatn
+		}
+		if strings.TrimSpace(it.Image) == "" {
+			it.Image = p.Image
+		}
+		subtotal += it.UnitPrice * int64(it.Quantity)
+	}
+	req.SubtotalUzs = subtotal
 	req.DeliveryFeeUzs = zone.FeeUzs
 	order, err := a.Store.CreateOrder(claims.UserID, req)
 	if err != nil {
@@ -379,7 +431,100 @@ func (a *API) CreateOrder(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	go a.Telegram.NotifyNewOrder(order)
+	go a.Telegram.NotifyCustomerNewOrder(a.customerChatID(order), order, a.SiteURL)
+	// The customer's own view doesn't need their Telegram identity echoed back.
+	order.Customer = nil
 	writeJSON(w, http.StatusCreated, order)
+}
+
+// customerChatID resolves the Telegram chat for the order's user (private chats
+// share the user's Telegram id). Zero when unknown.
+func (a *API) customerChatID(order *models.Order) int64 {
+	if order == nil {
+		return 0
+	}
+	tg := ""
+	if order.Customer != nil {
+		tg = order.Customer.TelegramID
+	}
+	if tg == "" && order.UserID != "" {
+		if u, err := a.Store.GetUser(order.UserID); err == nil && u != nil {
+			tg = u.TelegramID
+		}
+	}
+	id, _ := strconv.ParseInt(strings.TrimSpace(tg), 10, 64)
+	return id
+}
+
+// setOrderStatus updates the status and fans out notifications. Shared by the
+// admin API and the Telegram inline buttons.
+func (a *API) setOrderStatus(id, status string) (*models.Order, error) {
+	if !models.ValidOrderStatus(status) {
+		return nil, fmt.Errorf("invalid status")
+	}
+	before, err := a.Store.GetOrder(id)
+	if err != nil {
+		return nil, err
+	}
+	if before == nil {
+		return nil, sql.ErrNoRows
+	}
+	if before.Status == status {
+		return before, nil
+	}
+	if err := a.Store.UpdateOrderStatus(id, status); err != nil {
+		return nil, err
+	}
+	order, err := a.Store.GetOrder(id)
+	if err != nil {
+		return nil, err
+	}
+	go a.Telegram.NotifyCustomerStatus(a.customerChatID(order), order, a.SiteURL)
+	return order, nil
+}
+
+// ---- Admin: orders -------------------------------------------------------
+
+func (a *API) AdminListOrders(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	f := models.OrderFilters{
+		Status: strings.TrimSpace(q.Get("status")),
+		Query:  strings.TrimSpace(q.Get("q")),
+	}
+	if f.Status != "" && !models.ValidOrderStatus(f.Status) {
+		writeError(w, http.StatusBadRequest, "invalid status")
+		return
+	}
+	f.Limit, _ = strconv.Atoi(q.Get("limit"))
+	f.Offset, _ = strconv.Atoi(q.Get("offset"))
+	page, err := a.Store.ListAllOrders(f)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, page)
+}
+
+func (a *API) AdminGetOrder(w http.ResponseWriter, r *http.Request) {
+	order, err := a.Store.GetOrder(chi.URLParam(r, "id"))
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if order == nil {
+		writeError(w, http.StatusNotFound, "not found")
+		return
+	}
+	writeJSON(w, http.StatusOK, order)
+}
+
+func (a *API) AdminStats(w http.ResponseWriter, r *http.Request) {
+	st, err := a.Store.OrderStats()
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, st)
 }
 
 func (a *API) ListOrders(w http.ResponseWriter, r *http.Request) {
@@ -396,6 +541,9 @@ func (a *API) ListOrders(w http.ResponseWriter, r *http.Request) {
 	if orders == nil {
 		orders = []models.Order{}
 	}
+	for i := range orders {
+		orders[i].Customer = nil
+	}
 	writeJSON(w, http.StatusOK, orders)
 }
 
@@ -408,18 +556,19 @@ func (a *API) UpdateOrderStatus(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid json")
 		return
 	}
-	allowed := map[string]bool{
-		"pending": true, "confirmed": true, "shipping": true, "delivered": true, "cancelled": true,
-	}
-	if !allowed[body.Status] {
+	if !models.ValidOrderStatus(body.Status) {
 		writeError(w, http.StatusBadRequest, "invalid status")
 		return
 	}
-	if err := a.Store.UpdateOrderStatus(id, body.Status); err != nil {
+	order, err := a.setOrderStatus(id, body.Status)
+	if err == sql.ErrNoRows {
+		writeError(w, http.StatusNotFound, "order not found")
+		return
+	}
+	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	order, _ := a.Store.GetOrder(id)
 	writeJSON(w, http.StatusOK, order)
 }
 
@@ -566,23 +715,31 @@ func (a *API) handleAdminCallback(cb *telegram.CallbackQuery) {
 		_ = a.Telegram.AnswerCallback(cb.ID, "Noto‘g‘ri ma’lumot")
 		return
 	}
-	allowed := map[string]bool{
-		"confirmed": true, "shipping": true, "delivered": true, "cancelled": true,
-	}
-	if !allowed[status] {
+	if status == "pending" || !models.ValidOrderStatus(status) {
 		_ = a.Telegram.AnswerCallback(cb.ID, "Noto‘g‘ri status")
 		return
 	}
-	if err := a.Store.UpdateOrderStatus(orderID, status); err != nil {
+	order, err := a.setOrderStatus(orderID, status)
+	if err != nil {
 		_ = a.Telegram.AnswerCallback(cb.ID, "Xato: "+err.Error())
 		return
 	}
-	order, _ := a.Store.GetOrder(orderID)
-	_ = a.Telegram.AnswerCallback(cb.ID, "Status: "+status)
+	_ = a.Telegram.AnswerCallback(cb.ID, "Status: "+telegram.StatusLabel(status))
 	if order != nil && cb.Message != nil && cb.Message.Chat != nil {
-		text := telegram.FormatOrderMessage(order) // need to export
+		text := telegram.FormatOrderMessage(order)
 		_ = a.Telegram.EditMessage(cb.Message.Chat.ID, cb.Message.MessageID, text, nil)
 	}
+}
+
+// finalPrice mirrors the storefront: price minus percentage, rounded.
+func finalPrice(price int64, discount int) int64 {
+	if discount <= 0 {
+		return price
+	}
+	if discount > 100 {
+		discount = 100
+	}
+	return (price*int64(100-discount) + 50) / 100
 }
 
 func splitCSV(s string) []string {

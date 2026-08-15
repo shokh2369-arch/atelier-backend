@@ -102,6 +102,10 @@ func main() {
 			r.Delete("/products/{id}", api.DeleteProduct)
 			r.Post("/upload", api.Upload)
 			r.Patch("/orders/{id}/status", api.UpdateOrderStatus)
+			r.Get("/admin/orders", api.AdminListOrders)
+			r.Get("/admin/orders/{id}", api.AdminGetOrder)
+			r.Patch("/admin/orders/{id}/status", api.UpdateOrderStatus)
+			r.Get("/admin/stats", api.AdminStats)
 		})
 	})
 

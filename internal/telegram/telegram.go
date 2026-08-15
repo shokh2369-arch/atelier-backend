@@ -86,11 +86,89 @@ func FormatOrderMessage(order *models.Order) string {
 	return formatOrderMessage(order)
 }
 
+// StatusLabel is the customer-facing status text (Uzbek Latin — the store's default).
+func StatusLabel(status string) string {
+	switch status {
+	case "pending":
+		return "Kutilmoqda"
+	case "confirmed":
+		return "Tasdiqlangan"
+	case "shipping":
+		return "Yoʻlda"
+	case "delivered":
+		return "Yetkazilgan"
+	case "cancelled":
+		return "Bekor qilingan"
+	}
+	return status
+}
+
+func shortOrderID(id string) string {
+	if len(id) <= 6 {
+		return strings.ToUpper(id)
+	}
+	return strings.ToUpper(id[len(id)-6:])
+}
+
+// NotifyCustomerNewOrder confirms a new order to the customer in their bot chat.
+func (c *Client) NotifyCustomerNewOrder(chatID int64, order *models.Order, siteURL string) {
+	if c == nil || c.Token == "" || chatID == 0 || order == nil {
+		return
+	}
+	var b strings.Builder
+	b.WriteString("✅ Buyurtmangiz qabul qilindi!\n")
+	b.WriteString(fmt.Sprintf("Buyurtma № %s\n", shortOrderID(order.ID)))
+	b.WriteString(fmt.Sprintf("Jami: %s soʻm (yetkazish %s soʻm)\n\n", formatUzs(order.TotalUzs), formatUzs(order.DeliveryFeeUzs)))
+	for _, it := range order.Items {
+		b.WriteString(fmt.Sprintf("• %s ×%d (%s)\n", it.Name, it.Quantity, it.Size))
+	}
+	b.WriteString("\n24 soat ichida siz bilan bogʻlanamiz. Holatni shu yerda va saytda kuzatib boring")
+	if siteURL != "" {
+		b.WriteString(":\n" + siteURL + "/orders")
+	} else {
+		b.WriteString(".")
+	}
+	if err := c.SendToChat(chatID, b.String()); err != nil {
+		log.Printf("telegram notify customer (new order): %v", err)
+	}
+}
+
+// NotifyCustomerStatus tells the customer their order moved to a new status.
+func (c *Client) NotifyCustomerStatus(chatID int64, order *models.Order, siteURL string) {
+	if c == nil || c.Token == "" || chatID == 0 || order == nil {
+		return
+	}
+	icon := "ℹ️"
+	hint := ""
+	switch order.Status {
+	case "confirmed":
+		icon, hint = "✅", "Buyurtmangiz tasdiqlandi va tayyorlanmoqda."
+	case "shipping":
+		icon, hint = "🚚", "Buyurtmangiz yoʻlga chiqdi."
+	case "delivered":
+		icon, hint = "📦", "Buyurtmangiz yetkazildi. Xaridingiz uchun rahmat!"
+	case "cancelled":
+		icon, hint = "❌", "Buyurtmangiz bekor qilindi. Savollar boʻlsa, biz bilan bogʻlaning."
+	case "pending":
+		icon, hint = "⏳", "Buyurtmangiz koʻrib chiqilmoqda."
+	}
+	text := fmt.Sprintf("%s Buyurtma № %s — %s\n%s", icon, shortOrderID(order.ID), StatusLabel(order.Status), hint)
+	if siteURL != "" {
+		text += "\n\n" + siteURL + "/orders"
+	}
+	if err := c.SendToChat(chatID, text); err != nil {
+		log.Printf("telegram notify customer (status): %v", err)
+	}
+}
+
 func formatOrderMessage(order *models.Order) string {
 	var b strings.Builder
-	b.WriteString("🛒 Yangi buyurtma\n")
+	b.WriteString("🛒 Buyurtma № " + shortOrderID(order.ID) + "\n")
 	b.WriteString(fmt.Sprintf("ID: %s\n", order.ID))
-	b.WriteString(fmt.Sprintf("Status: %s\n", order.Status))
+	b.WriteString(fmt.Sprintf("Status: %s\n", StatusLabel(order.Status)))
+	if order.Customer != nil && order.Customer.Username != "" {
+		b.WriteString(fmt.Sprintf("Telegram: @%s\n", order.Customer.Username))
+	}
 	b.WriteString(fmt.Sprintf("Jami: %s soʻm\n", formatUzs(order.TotalUzs)))
 	b.WriteString(fmt.Sprintf("Yetkazish: %s soʻm\n", formatUzs(order.DeliveryFeeUzs)))
 	b.WriteString("\n👤 Mijoz\n")
@@ -139,9 +217,9 @@ func formatUzs(n int64) string {
 }
 
 type sendBody struct {
-	ChatID      int64                  `json:"chat_id"`
-	Text        string                 `json:"text"`
-	ReplyMarkup *InlineKeyboardMarkup  `json:"reply_markup,omitempty"`
+	ChatID      int64                 `json:"chat_id"`
+	Text        string                `json:"text"`
+	ReplyMarkup *InlineKeyboardMarkup `json:"reply_markup,omitempty"`
 }
 
 type InlineKeyboardButton struct {
@@ -186,8 +264,8 @@ func (c *Client) SetWebhook(webhookURL string) error {
 		return nil
 	}
 	payload, _ := json.Marshal(map[string]any{
-		"url":             webhookURL,
-		"allowed_updates": []string{"message", "callback_query"},
+		"url":                  webhookURL,
+		"allowed_updates":      []string{"message", "callback_query"},
 		"drop_pending_updates": true,
 	})
 	if err := c.apiPOST("setWebhook", payload); err != nil {

@@ -86,9 +86,11 @@ func (s *Store) ListProducts(f models.ProductFilters) ([]models.Product, error) 
 		order = "CAST(price * (100 - discount_percent) / 100 AS INTEGER) DESC"
 	}
 
+	// The storefront loads the whole catalog once and filters client-side,
+	// so the default page has to comfortably exceed the catalog size.
 	limit := f.Limit
-	if limit <= 0 {
-		limit = 100
+	if limit <= 0 || limit > 1000 {
+		limit = 1000
 	}
 	offset := f.Offset
 	if offset < 0 {
@@ -390,70 +392,222 @@ VALUES (?, ?, ?, ?, ?, ?, ?)`)
 	return s.GetOrder(id)
 }
 
-func (s *Store) GetOrder(id string) (*models.Order, error) {
+const orderCols = `o.id, o.user_id, o.status, o.full_name, o.phone, o.viloyat_id, o.zone_id, o.city, o.street, o.landmark,
+  o.subtotal_uzs, o.delivery_fee_uzs, o.total_uzs, o.created_at, COALESCE(o.updated_at, o.created_at),
+  COALESCE(u.name, ''), COALESCE(u.username, ''), COALESCE(u.telegram_id, '')`
+
+func scanOrder(scanner interface{ Scan(dest ...any) error }) (models.Order, error) {
 	var o models.Order
 	var landmark sql.NullString
-	var created string
-	err := s.DB.QueryRow(`
-SELECT id, user_id, status, full_name, phone, viloyat_id, zone_id, city, street, landmark,
-  subtotal_uzs, delivery_fee_uzs, total_uzs, created_at
-FROM orders WHERE id = ?`, id).Scan(
+	var created, updated string
+	var cName, cUser, cTg string
+	err := scanner.Scan(
 		&o.ID, &o.UserID, &o.Status,
 		&o.Address.FullName, &o.Address.Phone, &o.Address.ViloyatID, &o.Address.ZoneID,
 		&o.Address.City, &o.Address.Street, &landmark,
-		&o.SubtotalUzs, &o.DeliveryFeeUzs, &o.TotalUzs, &created,
+		&o.SubtotalUzs, &o.DeliveryFeeUzs, &o.TotalUzs, &created, &updated,
+		&cName, &cUser, &cTg,
 	)
+	if err != nil {
+		return o, err
+	}
+	o.Address.Landmark = landmark.String
+	o.CreatedAt, _ = time.Parse("2006-01-02 15:04:05", created)
+	o.UpdatedAt, _ = time.Parse("2006-01-02 15:04:05", updated)
+	if cName != "" || cUser != "" || cTg != "" {
+		o.Customer = &models.OrderCustomer{Name: cName, Username: cUser, TelegramID: cTg}
+	}
+	if o.Items == nil {
+		o.Items = []models.OrderItem{}
+	}
+	return o, nil
+}
+
+func (s *Store) loadOrderItems(orders []models.Order) error {
+	if len(orders) == 0 {
+		return nil
+	}
+	index := map[string]int{}
+	placeholders := make([]string, 0, len(orders))
+	args := make([]any, 0, len(orders))
+	for i, o := range orders {
+		index[o.ID] = i
+		placeholders = append(placeholders, "?")
+		args = append(args, o.ID)
+	}
+	rows, err := s.DB.Query(fmt.Sprintf(`
+SELECT order_id, product_id, name, size, quantity, unit_price, image
+FROM order_items WHERE order_id IN (%s) ORDER BY id`, strings.Join(placeholders, ",")), args...)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var orderID string
+		var it models.OrderItem
+		if err := rows.Scan(&orderID, &it.ProductID, &it.Name, &it.Size, &it.Quantity, &it.UnitPrice, &it.Image); err != nil {
+			return err
+		}
+		if i, ok := index[orderID]; ok {
+			orders[i].Items = append(orders[i].Items, it)
+		}
+	}
+	return rows.Err()
+}
+
+func (s *Store) GetOrder(id string) (*models.Order, error) {
+	row := s.DB.QueryRow(`SELECT `+orderCols+` FROM orders o LEFT JOIN users u ON u.id = o.user_id WHERE o.id = ?`, id)
+	o, err := scanOrder(row)
 	if err == sql.ErrNoRows {
 		return nil, nil
 	}
 	if err != nil {
 		return nil, err
 	}
-	o.Address.Landmark = landmark.String
-	o.CreatedAt, _ = time.Parse("2006-01-02 15:04:05", created)
-
-	rows, err := s.DB.Query(`
-SELECT product_id, name, size, quantity, unit_price, image FROM order_items WHERE order_id = ?`, id)
-	if err != nil {
+	list := []models.Order{o}
+	if err := s.loadOrderItems(list); err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-	for rows.Next() {
-		var it models.OrderItem
-		if err := rows.Scan(&it.ProductID, &it.Name, &it.Size, &it.Quantity, &it.UnitPrice, &it.Image); err != nil {
-			return nil, err
-		}
-		o.Items = append(o.Items, it)
-	}
-	return &o, rows.Err()
+	return &list[0], nil
 }
 
-func (s *Store) ListOrders(userID string) ([]models.Order, error) {
-	rows, err := s.DB.Query(`SELECT id FROM orders WHERE user_id = ? ORDER BY created_at DESC`, userID)
+// ListAllOrders is the admin view: every order, newest first, with optional
+// status filter and free-text search across id, name, phone and Telegram user.
+func (s *Store) ListAllOrders(f models.OrderFilters) (*models.OrderPage, error) {
+	where := []string{"1=1"}
+	args := []any{}
+	if f.Status != "" {
+		where = append(where, "o.status = ?")
+		args = append(args, f.Status)
+	}
+	if q := strings.TrimSpace(f.Query); q != "" {
+		like := "%" + strings.ToLower(q) + "%"
+		digits := strings.Map(func(r rune) rune {
+			if r >= '0' && r <= '9' {
+				return r
+			}
+			return -1
+		}, q)
+		where = append(where, `(lower(o.id) LIKE ? OR lower(o.full_name) LIKE ? OR lower(COALESCE(u.name,'')) LIKE ?
+			OR lower(COALESCE(u.username,'')) LIKE ? OR (? <> '' AND replace(replace(replace(o.phone,' ',''),'-',''),'+','') LIKE ?))`)
+		args = append(args, like, like, like, like, digits, "%"+digits+"%")
+	}
+	limit := f.Limit
+	if limit <= 0 || limit > 200 {
+		limit = 50
+	}
+	offset := f.Offset
+	if offset < 0 {
+		offset = 0
+	}
+	whereSQL := strings.Join(where, " AND ")
+
+	var total int
+	if err := s.DB.QueryRow(`SELECT COUNT(*) FROM orders o LEFT JOIN users u ON u.id = o.user_id WHERE `+whereSQL, args...).Scan(&total); err != nil {
+		return nil, err
+	}
+
+	rows, err := s.DB.Query(fmt.Sprintf(`SELECT %s FROM orders o LEFT JOIN users u ON u.id = o.user_id
+WHERE %s ORDER BY o.created_at DESC LIMIT ? OFFSET ?`, orderCols, whereSQL), append(args, limit, offset)...)
+	if err != nil {
+		return nil, err
+	}
+	orders := []models.Order{}
+	for rows.Next() {
+		o, err := scanOrder(rows)
+		if err != nil {
+			rows.Close()
+			return nil, err
+		}
+		orders = append(orders, o)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return nil, err
+	}
+	rows.Close()
+	if err := s.loadOrderItems(orders); err != nil {
+		return nil, err
+	}
+	return &models.OrderPage{Orders: orders, Total: total, Limit: limit, Offset: offset}, nil
+}
+
+func (s *Store) OrderStats() (*models.OrderStats, error) {
+	st := &models.OrderStats{}
+	rows, err := s.DB.Query(`SELECT status, COUNT(*), COALESCE(SUM(total_uzs),0) FROM orders GROUP BY status`)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	var out []models.Order
 	for rows.Next() {
-		var id string
-		if err := rows.Scan(&id); err != nil {
+		var status string
+		var n int
+		var sum int64
+		if err := rows.Scan(&status, &n, &sum); err != nil {
 			return nil, err
 		}
-		o, err := s.GetOrder(id)
-		if err != nil {
-			return nil, err
-		}
-		if o != nil {
-			out = append(out, *o)
+		st.Total += n
+		switch status {
+		case "pending":
+			st.Pending = n
+		case "confirmed":
+			st.Confirmed = n
+		case "shipping":
+			st.Shipping = n
+		case "delivered":
+			st.Delivered = n
+			st.RevenueUzs = sum
+		case "cancelled":
+			st.Cancelled = n
 		}
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	_ = s.DB.QueryRow(`SELECT COUNT(*) FROM orders WHERE created_at >= datetime('now', 'start of day')`).Scan(&st.Today)
+	_ = s.DB.QueryRow(`SELECT COUNT(*) FROM products`).Scan(&st.Products)
+	_ = s.DB.QueryRow(`SELECT COUNT(*) FROM users`).Scan(&st.Customers)
+	return st, nil
+}
+
+// ListOrders returns one user's orders, newest first. Rows are fully read
+// (and released) before items are loaded — SQLite runs on a single connection.
+func (s *Store) ListOrders(userID string) ([]models.Order, error) {
+	rows, err := s.DB.Query(`SELECT `+orderCols+` FROM orders o LEFT JOIN users u ON u.id = o.user_id
+WHERE o.user_id = ? ORDER BY o.created_at DESC`, userID)
+	if err != nil {
+		return nil, err
+	}
+	out := []models.Order{}
+	for rows.Next() {
+		o, err := scanOrder(rows)
+		if err != nil {
+			rows.Close()
+			return nil, err
+		}
+		out = append(out, o)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return nil, err
+	}
+	rows.Close()
+	if err := s.loadOrderItems(out); err != nil {
+		return nil, err
+	}
+	return out, nil
 }
 
 func (s *Store) UpdateOrderStatus(id, status string) error {
-	_, err := s.DB.Exec(`UPDATE orders SET status = ? WHERE id = ?`, status, id)
-	return err
+	res, err := s.DB.Exec(`UPDATE orders SET status = ?, updated_at = ? WHERE id = ?`,
+		status, time.Now().UTC().Format("2006-01-02 15:04:05"), id)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return sql.ErrNoRows
+	}
+	return nil
 }
 
 func (s *Store) CreateLoginSession(nonce string) error {
