@@ -471,6 +471,26 @@ func (s *Store) GetOrder(id string) (*models.Order, error) {
 	return &list[0], nil
 }
 
+// GetOrderByShortID resolves "873000" (last 6 chars, case-insensitive) or a full id.
+func (s *Store) GetOrderByShortID(ref string) (*models.Order, error) {
+	ref = strings.TrimSpace(strings.TrimPrefix(ref, "№"))
+	if ref == "" {
+		return nil, nil
+	}
+	if o, err := s.GetOrder(ref); err != nil || o != nil {
+		return o, err
+	}
+	var id string
+	err := s.DB.QueryRow(`SELECT id FROM orders WHERE upper(substr(id, -6)) = upper(?) ORDER BY created_at DESC LIMIT 1`, ref).Scan(&id)
+	if err == sql.ErrNoRows {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return s.GetOrder(id)
+}
+
 // ListAllOrders is the admin view: every order, newest first, with optional
 // status filter and free-text search across id, name, phone and Telegram user.
 func (s *Store) ListAllOrders(f models.OrderFilters) (*models.OrderPage, error) {

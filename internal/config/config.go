@@ -21,7 +21,8 @@ type Config struct {
 	CloudinaryPreset string
 	TelegramBotToken string
 	TelegramBotName  string
-	TelegramAdminID  string
+	TelegramAdminID  string // comma-separated Telegram user ids
+	TelegramSecret   string // optional webhook secret (derived from the token when empty)
 	PublicURL        string
 	FrontendURL      string
 }
@@ -45,6 +46,7 @@ func Load() Config {
 		TelegramBotToken: os.Getenv("TELEGRAM_BOT_TOKEN"),
 		TelegramBotName:  strings.TrimPrefix(os.Getenv("TELEGRAM_BOT_USERNAME"), "@"),
 		TelegramAdminID:  firstNonEmpty(os.Getenv("TELEGRAM_ADMIN_ID"), os.Getenv("TELEGRAM_ADMIN_CHAT_ID")),
+		TelegramSecret:   os.Getenv("TELEGRAM_WEBHOOK_SECRET"),
 		PublicURL: strings.TrimRight(firstNonEmpty(
 			os.Getenv("PUBLIC_URL"),
 			os.Getenv("RENDER_EXTERNAL_URL"),

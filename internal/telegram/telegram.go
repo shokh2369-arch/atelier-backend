@@ -2,8 +2,11 @@ package telegram
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"html"
 	"io"
 	"log"
 	"net/http"
@@ -14,56 +17,116 @@ import (
 	"github.com/shokh2369-arch/atelier/backend/internal/models"
 )
 
+// Client is a minimal Telegram Bot API client for the ATELIER admin bot.
+//
+//   - Any user: bot login deep-links, /start, /whoami, /buyurtmalarim
+//   - Admins (TELEGRAM_ADMIN_ID, comma-separated): order alerts with inline
+//     status buttons, /orders, /pending, /order <id>, /stats
 type Client struct {
-	Token   string
-	AdminID int64
-	HTTP    *http.Client
+	Token    string
+	AdminIDs []int64
+	// Secret is sent by Telegram in X-Telegram-Bot-Api-Secret-Token so the
+	// webhook can reject forged updates.
+	Secret string
+	HTTP   *http.Client
+	// BaseURL lets tests point the client at a fake Bot API server.
+	BaseURL string
 }
 
-func New(token, adminID string) *Client {
-	id, _ := strconv.ParseInt(strings.TrimSpace(adminID), 10, 64)
-	return &Client{
-		Token:   strings.TrimSpace(token),
-		AdminID: id,
-		HTTP:    &http.Client{Timeout: 15 * time.Second},
+func New(token, adminIDs, webhookSecret string) *Client {
+	c := &Client{
+		Token: strings.TrimSpace(token),
+		HTTP:  &http.Client{Timeout: 15 * time.Second},
 	}
+	for _, part := range strings.Split(adminIDs, ",") {
+		if id, err := strconv.ParseInt(strings.TrimSpace(part), 10, 64); err == nil && id != 0 {
+			c.AdminIDs = append(c.AdminIDs, id)
+		}
+	}
+	secret := strings.TrimSpace(webhookSecret)
+	if secret == "" && c.Token != "" {
+		sum := sha256.Sum256([]byte("atelier-webhook:" + c.Token))
+		secret = hex.EncodeToString(sum[:])[:40]
+	}
+	c.Secret = secret
+	return c
 }
 
+// Enabled reports whether the bot can talk to at least one admin.
 func (c *Client) Enabled() bool {
-	return c != nil && c.Token != "" && c.AdminID != 0
+	return c != nil && c.Token != "" && len(c.AdminIDs) > 0
+}
+
+// Configured reports whether the bot token is present (login + customer messages).
+func (c *Client) Configured() bool {
+	return c != nil && c.Token != ""
 }
 
 func (c *Client) IsAdmin(telegramUserID int64) bool {
-	return c.Enabled() && telegramUserID == c.AdminID
+	if c == nil {
+		return false
+	}
+	for _, id := range c.AdminIDs {
+		if id == telegramUserID {
+			return true
+		}
+	}
+	return false
 }
 
+// PrimaryAdminID is kept for logging only.
+func (c *Client) PrimaryAdminID() int64 {
+	if c == nil || len(c.AdminIDs) == 0 {
+		return 0
+	}
+	return c.AdminIDs[0]
+}
+
+/* ------------------------------------------------------------------ */
+/* Sending                                                             */
+/* ------------------------------------------------------------------ */
+
+// SendToAdmin broadcasts an HTML message to every admin.
 func (c *Client) SendToAdmin(text string) error {
+	return c.SendToAdminWithKeyboard(text, nil)
+}
+
+func (c *Client) SendToAdminWithKeyboard(text string, kb *InlineKeyboardMarkup) error {
 	if !c.Enabled() {
 		return nil
 	}
-	return c.sendMessage(c.AdminID, text, nil)
+	var firstErr error
+	for _, id := range c.AdminIDs {
+		if err := c.sendMessageAny(id, text, kb); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	return firstErr
 }
 
-// SendToChat sends a message to any chat (used for user login confirmation).
+// SendToAdminChat sends a keyboard message to one admin chat (command replies).
+func (c *Client) SendToAdminChat(chatID int64, text string, kb *InlineKeyboardMarkup) error {
+	if !c.Configured() || !c.IsAdmin(chatID) {
+		return fmt.Errorf("refusing to send admin content to non-admin chat %d", chatID)
+	}
+	return c.sendMessageAny(chatID, text, kb)
+}
+
+// SendToChat sends an HTML message to any chat (customers, login confirmations).
 func (c *Client) SendToChat(chatID int64, text string) error {
-	if c == nil || c.Token == "" {
+	if !c.Configured() || chatID == 0 {
 		return nil
 	}
 	return c.sendMessageAny(chatID, text, nil)
 }
 
-func (c *Client) sendMessage(chatID int64, text string, kb *InlineKeyboardMarkup) error {
-	if chatID != c.AdminID {
-		return fmt.Errorf("refusing to send to non-admin chat %d", chatID)
-	}
-	return c.sendMessageAny(chatID, text, kb)
-}
-
 func (c *Client) sendMessageAny(chatID int64, text string, kb *InlineKeyboardMarkup) error {
 	payload, err := json.Marshal(sendBody{
-		ChatID:      chatID,
-		Text:        text,
-		ReplyMarkup: kb,
+		ChatID:                chatID,
+		Text:                  text,
+		ParseMode:             "HTML",
+		DisableWebPagePreview: true,
+		ReplyMarkup:           kb,
 	})
 	if err != nil {
 		return err
@@ -71,22 +134,42 @@ func (c *Client) sendMessageAny(chatID int64, text string, kb *InlineKeyboardMar
 	return c.apiPOST("sendMessage", payload)
 }
 
-func (c *Client) NotifyNewOrder(order *models.Order) {
-	if c == nil || order == nil || !c.Enabled() {
-		return
+// EditMessage rewrites one of the bot's own messages (admin chats only).
+func (c *Client) EditMessage(chatID int64, messageID int64, text string, kb *InlineKeyboardMarkup) error {
+	if !c.IsAdmin(chatID) {
+		return fmt.Errorf("refusing to edit non-admin chat")
 	}
-	text := formatOrderMessage(order)
-	kb := orderStatusKeyboard(order.ID)
-	if err := c.sendMessage(c.AdminID, text, kb); err != nil {
-		log.Printf("telegram notify order: %v", err)
+	body := map[string]any{
+		"chat_id":                  chatID,
+		"message_id":               messageID,
+		"text":                     text,
+		"parse_mode":               "HTML",
+		"disable_web_page_preview": true,
 	}
+	if kb != nil {
+		body["reply_markup"] = kb
+	}
+	payload, _ := json.Marshal(body)
+	return c.apiPOST("editMessageText", payload)
 }
 
-func FormatOrderMessage(order *models.Order) string {
-	return formatOrderMessage(order)
+func (c *Client) AnswerCallback(callbackID, text string) error {
+	if !c.Configured() {
+		return nil
+	}
+	payload, _ := json.Marshal(map[string]any{
+		"callback_query_id": callbackID,
+		"text":              text,
+		"show_alert":        false,
+	})
+	return c.apiPOST("answerCallbackQuery", payload)
 }
 
-// StatusLabel is the customer-facing status text (Uzbek Latin — the store's default).
+/* ------------------------------------------------------------------ */
+/* Order messages                                                      */
+/* ------------------------------------------------------------------ */
+
+// StatusLabel is the human status text (Uzbek Latin — the store's default).
 func StatusLabel(status string) string {
 	switch status {
 	case "pending":
@@ -103,28 +186,117 @@ func StatusLabel(status string) string {
 	return status
 }
 
-func shortOrderID(id string) string {
+func statusIcon(status string) string {
+	switch status {
+	case "pending":
+		return "⏳"
+	case "confirmed":
+		return "✅"
+	case "shipping":
+		return "🚚"
+	case "delivered":
+		return "📦"
+	case "cancelled":
+		return "❌"
+	}
+	return "•"
+}
+
+// ShortID is the last 6 characters of an order id, upper-cased ("№873000").
+func ShortID(id string) string {
 	if len(id) <= 6 {
 		return strings.ToUpper(id)
 	}
 	return strings.ToUpper(id[len(id)-6:])
 }
 
+func esc(s string) string { return html.EscapeString(s) }
+
+// OrderMessage renders the admin card for an order (HTML).
+// zoneName is optional; when empty the raw zone id is used.
+func OrderMessage(order *models.Order, zoneName string) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "%s <b>Buyurtma №%s</b> — %s\n", statusIcon(order.Status), ShortID(order.ID), StatusLabel(order.Status))
+	fmt.Fprintf(&b, "<code>%s</code>\n", esc(order.ID))
+	if !order.CreatedAt.IsZero() {
+		fmt.Fprintf(&b, "📅 %s\n", order.CreatedAt.Local().Format("02.01.2006 15:04"))
+	}
+	b.WriteString("\n👤 <b>Mijoz</b>\n")
+	fmt.Fprintf(&b, "%s · %s\n", esc(order.Address.FullName), esc(order.Address.Phone))
+	if order.Customer != nil && order.Customer.Username != "" {
+		fmt.Fprintf(&b, "@%s\n", esc(order.Customer.Username))
+	}
+	place := zoneName
+	if place == "" {
+		place = order.Address.ZoneID
+	}
+	fmt.Fprintf(&b, "📍 %s · %s, %s", esc(place), esc(order.Address.City), esc(order.Address.Street))
+	if order.Address.Landmark != "" {
+		fmt.Fprintf(&b, " (%s)", esc(order.Address.Landmark))
+	}
+	b.WriteString("\n\n📦 <b>Mahsulotlar</b>\n")
+	for _, it := range order.Items {
+		fmt.Fprintf(&b, "• %s ×%d (%s) — %s\n", esc(it.Name), it.Quantity, esc(it.Size), formatUzs(it.UnitPrice*int64(it.Quantity)))
+	}
+	fmt.Fprintf(&b, "Yetkazish: %s\n", formatUzs(order.DeliveryFeeUzs))
+	fmt.Fprintf(&b, "<b>Jami: %s soʻm</b>", formatUzs(order.TotalUzs))
+	return b.String()
+}
+
+// OrderKeyboard offers only the transitions that make sense for the current
+// status, plus a deep link into the web admin.
+func OrderKeyboard(order *models.Order, adminURL string) *InlineKeyboardMarkup {
+	mk := func(label, status string) InlineKeyboardButton {
+		return InlineKeyboardButton{Text: label, CallbackData: "ord:" + order.ID + ":" + status}
+	}
+	var rows [][]InlineKeyboardButton
+	switch order.Status {
+	case "pending":
+		rows = append(rows, []InlineKeyboardButton{mk("✅ Tasdiqlash", "confirmed"), mk("❌ Bekor qilish", "cancelled")})
+	case "confirmed":
+		rows = append(rows, []InlineKeyboardButton{mk("🚚 Yoʻlga chiqdi", "shipping"), mk("❌ Bekor qilish", "cancelled")})
+	case "shipping":
+		rows = append(rows, []InlineKeyboardButton{mk("📦 Yetkazildi", "delivered"), mk("❌ Bekor qilish", "cancelled")})
+	case "cancelled":
+		rows = append(rows, []InlineKeyboardButton{mk("↩️ Qayta ochish", "pending")})
+	}
+	if adminURL != "" {
+		rows = append(rows, []InlineKeyboardButton{{
+			Text: "🖥 Panelda ochish",
+			URL:  strings.TrimRight(adminURL, "/") + "/admin/orders?q=" + order.ID,
+		}})
+	}
+	if len(rows) == 0 {
+		return nil
+	}
+	return &InlineKeyboardMarkup{InlineKeyboard: rows}
+}
+
+// NotifyNewOrder alerts every admin with the order card and action buttons.
+func (c *Client) NotifyNewOrder(order *models.Order, zoneName, adminURL string) {
+	if c == nil || order == nil || !c.Enabled() {
+		return
+	}
+	text := "🛒 <b>Yangi buyurtma!</b>\n\n" + OrderMessage(order, zoneName)
+	if err := c.SendToAdminWithKeyboard(text, OrderKeyboard(order, adminURL)); err != nil {
+		log.Printf("telegram notify order: %v", err)
+	}
+}
+
 // NotifyCustomerNewOrder confirms a new order to the customer in their bot chat.
 func (c *Client) NotifyCustomerNewOrder(chatID int64, order *models.Order, siteURL string) {
-	if c == nil || c.Token == "" || chatID == 0 || order == nil {
+	if !c.Configured() || chatID == 0 || order == nil {
 		return
 	}
 	var b strings.Builder
-	b.WriteString("✅ Buyurtmangiz qabul qilindi!\n")
-	b.WriteString(fmt.Sprintf("Buyurtma № %s\n", shortOrderID(order.ID)))
-	b.WriteString(fmt.Sprintf("Jami: %s soʻm (yetkazish %s soʻm)\n\n", formatUzs(order.TotalUzs), formatUzs(order.DeliveryFeeUzs)))
+	fmt.Fprintf(&b, "✅ <b>Buyurtmangiz qabul qilindi!</b>\nBuyurtma №%s\n", ShortID(order.ID))
+	fmt.Fprintf(&b, "Jami: %s soʻm (yetkazish %s soʻm)\n\n", formatUzs(order.TotalUzs), formatUzs(order.DeliveryFeeUzs))
 	for _, it := range order.Items {
-		b.WriteString(fmt.Sprintf("• %s ×%d (%s)\n", it.Name, it.Quantity, it.Size))
+		fmt.Fprintf(&b, "• %s ×%d (%s)\n", esc(it.Name), it.Quantity, esc(it.Size))
 	}
-	b.WriteString("\n24 soat ichida siz bilan bogʻlanamiz. Holatni shu yerda va saytda kuzatib boring")
+	b.WriteString("\n24 soat ichida siz bilan bogʻlanamiz. Holatni shu yerda (/buyurtmalarim) va saytda kuzatib boring")
 	if siteURL != "" {
-		b.WriteString(":\n" + siteURL + "/orders")
+		fmt.Fprintf(&b, ":\n%s/orders", esc(strings.TrimRight(siteURL, "/")))
 	} else {
 		b.WriteString(".")
 	}
@@ -135,139 +307,114 @@ func (c *Client) NotifyCustomerNewOrder(chatID int64, order *models.Order, siteU
 
 // NotifyCustomerStatus tells the customer their order moved to a new status.
 func (c *Client) NotifyCustomerStatus(chatID int64, order *models.Order, siteURL string) {
-	if c == nil || c.Token == "" || chatID == 0 || order == nil {
+	if !c.Configured() || chatID == 0 || order == nil {
 		return
 	}
-	icon := "ℹ️"
 	hint := ""
 	switch order.Status {
 	case "confirmed":
-		icon, hint = "✅", "Buyurtmangiz tasdiqlandi va tayyorlanmoqda."
+		hint = "Buyurtmangiz tasdiqlandi va tayyorlanmoqda."
 	case "shipping":
-		icon, hint = "🚚", "Buyurtmangiz yoʻlga chiqdi."
+		hint = "Buyurtmangiz yoʻlga chiqdi."
 	case "delivered":
-		icon, hint = "📦", "Buyurtmangiz yetkazildi. Xaridingiz uchun rahmat!"
+		hint = "Buyurtmangiz yetkazildi. Xaridingiz uchun rahmat!"
 	case "cancelled":
-		icon, hint = "❌", "Buyurtmangiz bekor qilindi. Savollar boʻlsa, biz bilan bogʻlaning."
+		hint = "Buyurtmangiz bekor qilindi. Savollar boʻlsa, biz bilan bogʻlaning."
 	case "pending":
-		icon, hint = "⏳", "Buyurtmangiz koʻrib chiqilmoqda."
+		hint = "Buyurtmangiz koʻrib chiqilmoqda."
 	}
-	text := fmt.Sprintf("%s Buyurtma № %s — %s\n%s", icon, shortOrderID(order.ID), StatusLabel(order.Status), hint)
+	text := fmt.Sprintf("%s <b>Buyurtma №%s — %s</b>\n%s", statusIcon(order.Status), ShortID(order.ID), StatusLabel(order.Status), hint)
 	if siteURL != "" {
-		text += "\n\n" + siteURL + "/orders"
+		text += "\n\n" + esc(strings.TrimRight(siteURL, "/")) + "/orders"
 	}
 	if err := c.SendToChat(chatID, text); err != nil {
 		log.Printf("telegram notify customer (status): %v", err)
 	}
 }
 
-func formatOrderMessage(order *models.Order) string {
+// OrderLine is a one-line summary used by /orders and /buyurtmalarim.
+func OrderLine(order *models.Order) string {
+	return fmt.Sprintf("%s <b>№%s</b> · %s · %s soʻm · %s",
+		statusIcon(order.Status), ShortID(order.ID), StatusLabel(order.Status),
+		formatUzs(order.TotalUzs), esc(order.Address.FullName))
+}
+
+// StatsMessage renders /stats.
+func StatsMessage(st *models.OrderStats) string {
 	var b strings.Builder
-	b.WriteString("🛒 Buyurtma № " + shortOrderID(order.ID) + "\n")
-	b.WriteString(fmt.Sprintf("ID: %s\n", order.ID))
-	b.WriteString(fmt.Sprintf("Status: %s\n", StatusLabel(order.Status)))
-	if order.Customer != nil && order.Customer.Username != "" {
-		b.WriteString(fmt.Sprintf("Telegram: @%s\n", order.Customer.Username))
-	}
-	b.WriteString(fmt.Sprintf("Jami: %s soʻm\n", formatUzs(order.TotalUzs)))
-	b.WriteString(fmt.Sprintf("Yetkazish: %s soʻm\n", formatUzs(order.DeliveryFeeUzs)))
-	b.WriteString("\n👤 Mijoz\n")
-	b.WriteString(fmt.Sprintf("%s\n%s\n", order.Address.FullName, order.Address.Phone))
-	b.WriteString(fmt.Sprintf("%s, %s\n%s\n", order.Address.City, order.Address.ViloyatID, order.Address.Street))
-	if order.Address.Landmark != "" {
-		b.WriteString(fmt.Sprintf("Moʻljal: %s\n", order.Address.Landmark))
-	}
-	b.WriteString("\n📦 Mahsulotlar\n")
-	for _, it := range order.Items {
-		b.WriteString(fmt.Sprintf(
-			"• %s ×%d (%s) — %s\n",
-			it.Name, it.Quantity, it.Size, formatUzs(it.UnitPrice*int64(it.Quantity)),
-		))
-	}
+	b.WriteString("📊 <b>Statistika</b>\n\n")
+	fmt.Fprintf(&b, "⏳ Kutilmoqda: <b>%d</b>\n", st.Pending)
+	fmt.Fprintf(&b, "✅ Tasdiqlangan: %d\n", st.Confirmed)
+	fmt.Fprintf(&b, "🚚 Yoʻlda: %d\n", st.Shipping)
+	fmt.Fprintf(&b, "📦 Yetkazilgan: %d\n", st.Delivered)
+	fmt.Fprintf(&b, "❌ Bekor: %d\n\n", st.Cancelled)
+	fmt.Fprintf(&b, "Bugun: %d ta buyurtma\n", st.Today)
+	fmt.Fprintf(&b, "Jami: %d ta buyurtma · %d mijoz · %d mahsulot\n", st.Total, st.Customers, st.Products)
+	fmt.Fprintf(&b, "Tushum (yetkazilgan): <b>%s soʻm</b>", formatUzs(st.RevenueUzs))
 	return b.String()
 }
 
-func orderStatusKeyboard(orderID string) *InlineKeyboardMarkup {
-	mk := func(label, status string) InlineKeyboardButton {
-		return InlineKeyboardButton{
-			Text:         label,
-			CallbackData: "ord:" + orderID + ":" + status,
-		}
-	}
-	return &InlineKeyboardMarkup{
-		InlineKeyboard: [][]InlineKeyboardButton{
-			{mk("✅ Tasdiqlash", "confirmed"), mk("🚚 Yetkazish", "shipping")},
-			{mk("📦 Yetkazildi", "delivered"), mk("❌ Bekor", "cancelled")},
-		},
-	}
-}
-
 func formatUzs(n int64) string {
-	s := strconv.FormatInt(n, 10)
-	if len(s) <= 3 {
-		return s
+	neg := n < 0
+	if neg {
+		n = -n
 	}
+	s := strconv.FormatInt(n, 10)
 	var parts []string
 	for len(s) > 3 {
 		parts = append([]string{s[len(s)-3:]}, parts...)
 		s = s[:len(s)-3]
 	}
 	parts = append([]string{s}, parts...)
-	return strings.Join(parts, " ")
+	out := strings.Join(parts, " ")
+	if neg {
+		return "-" + out
+	}
+	return out
 }
 
+/* ------------------------------------------------------------------ */
+/* Bot API plumbing                                                    */
+/* ------------------------------------------------------------------ */
+
 type sendBody struct {
-	ChatID      int64                 `json:"chat_id"`
-	Text        string                `json:"text"`
-	ReplyMarkup *InlineKeyboardMarkup `json:"reply_markup,omitempty"`
+	ChatID                int64                 `json:"chat_id"`
+	Text                  string                `json:"text"`
+	ParseMode             string                `json:"parse_mode,omitempty"`
+	DisableWebPagePreview bool                  `json:"disable_web_page_preview,omitempty"`
+	ReplyMarkup           *InlineKeyboardMarkup `json:"reply_markup,omitempty"`
 }
 
 type InlineKeyboardButton struct {
 	Text         string `json:"text"`
 	CallbackData string `json:"callback_data,omitempty"`
+	URL          string `json:"url,omitempty"`
 }
 
 type InlineKeyboardMarkup struct {
 	InlineKeyboard [][]InlineKeyboardButton `json:"inline_keyboard"`
 }
 
-func (c *Client) AnswerCallback(callbackID, text string) error {
-	if !c.Enabled() {
-		return nil
-	}
-	payload, _ := json.Marshal(map[string]any{
-		"callback_query_id": callbackID,
-		"text":              text,
-		"show_alert":        false,
-	})
-	return c.apiPOST("answerCallbackQuery", payload)
+type BotCommand struct {
+	Command     string `json:"command"`
+	Description string `json:"description"`
 }
 
-func (c *Client) EditMessage(chatID int64, messageID int64, text string, kb *InlineKeyboardMarkup) error {
-	if chatID != c.AdminID {
-		return fmt.Errorf("refusing to edit non-admin chat")
+// SetWebhook registers the webhook with a secret token so forged updates
+// can be rejected (see VerifyWebhook).
+func (c *Client) SetWebhook(webhookURL string) error {
+	if !c.Configured() || webhookURL == "" {
+		return nil
 	}
 	body := map[string]any{
-		"chat_id":    chatID,
-		"message_id": messageID,
-		"text":       text,
-	}
-	if kb != nil {
-		body["reply_markup"] = kb
-	}
-	payload, _ := json.Marshal(body)
-	return c.apiPOST("editMessageText", payload)
-}
-
-func (c *Client) SetWebhook(webhookURL string) error {
-	if c == nil || c.Token == "" || webhookURL == "" {
-		return nil
-	}
-	payload, _ := json.Marshal(map[string]any{
 		"url":                  webhookURL,
 		"allowed_updates":      []string{"message", "callback_query"},
 		"drop_pending_updates": true,
-	})
+	}
+	if c.Secret != "" {
+		body["secret_token"] = c.Secret
+	}
+	payload, _ := json.Marshal(body)
 	if err := c.apiPOST("setWebhook", payload); err != nil {
 		return err
 	}
@@ -275,8 +422,54 @@ func (c *Client) SetWebhook(webhookURL string) error {
 	return nil
 }
 
+// VerifyWebhook checks Telegram's secret header on incoming updates.
+func (c *Client) VerifyWebhook(r *http.Request) bool {
+	if c == nil || c.Secret == "" {
+		return true
+	}
+	return r.Header.Get("X-Telegram-Bot-Api-Secret-Token") == c.Secret
+}
+
+// SetCommands publishes the command menu: a general set for everyone and a
+// richer set for each admin chat.
+func (c *Client) SetCommands() {
+	if !c.Configured() {
+		return
+	}
+	general := []BotCommand{
+		{"start", "Boshlash"},
+		{"buyurtmalarim", "Mening buyurtmalarim"},
+		{"whoami", "Telegram ID ni koʻrsatish"},
+	}
+	payload, _ := json.Marshal(map[string]any{"commands": general})
+	if err := c.apiPOST("setMyCommands", payload); err != nil {
+		log.Printf("telegram setMyCommands: %v", err)
+	}
+	admin := []BotCommand{
+		{"pending", "Kutilayotgan buyurtmalar"},
+		{"orders", "Oxirgi buyurtmalar"},
+		{"order", "Buyurtma: /order 873000"},
+		{"stats", "Statistika"},
+		{"help", "Yordam"},
+		{"whoami", "Telegram ID ni koʻrsatish"},
+	}
+	for _, id := range c.AdminIDs {
+		payload, _ := json.Marshal(map[string]any{
+			"commands": admin,
+			"scope":    map[string]any{"type": "chat", "chat_id": id},
+		})
+		if err := c.apiPOST("setMyCommands", payload); err != nil {
+			log.Printf("telegram setMyCommands (admin %d): %v", id, err)
+		}
+	}
+}
+
 func (c *Client) apiPOST(method string, payload []byte) error {
-	url := fmt.Sprintf("https://api.telegram.org/bot%s/%s", c.Token, method)
+	base := c.BaseURL
+	if base == "" {
+		base = "https://api.telegram.org"
+	}
+	url := fmt.Sprintf("%s/bot%s/%s", strings.TrimRight(base, "/"), c.Token, method)
 	req, err := http.NewRequest(http.MethodPost, url, bytes.NewReader(payload))
 	if err != nil {
 		return err
@@ -288,19 +481,20 @@ func (c *Client) apiPOST(method string, payload []byte) error {
 	}
 	defer res.Body.Close()
 	body, _ := io.ReadAll(io.LimitReader(res.Body, 4096))
-	if res.StatusCode >= 300 {
-		return fmt.Errorf("telegram %s: %s — %s", method, res.Status, string(body))
-	}
 	var parsed struct {
 		OK          bool   `json:"ok"`
 		Description string `json:"description"`
 	}
 	_ = json.Unmarshal(body, &parsed)
-	if !parsed.OK && parsed.Description != "" {
-		return fmt.Errorf("telegram %s: %s", method, parsed.Description)
+	if res.StatusCode >= 300 || (!parsed.OK && parsed.Description != "") {
+		return fmt.Errorf("telegram %s: %s — %s", method, res.Status, strings.TrimSpace(parsed.Description))
 	}
 	return nil
 }
+
+/* ------------------------------------------------------------------ */
+/* Update types                                                        */
+/* ------------------------------------------------------------------ */
 
 // Update is a minimal Telegram Bot API update.
 type Update struct {
@@ -326,6 +520,7 @@ type Message struct {
 type User struct {
 	ID        int64  `json:"id"`
 	FirstName string `json:"first_name"`
+	LastName  string `json:"last_name"`
 	Username  string `json:"username"`
 }
 

@@ -35,7 +35,7 @@ func main() {
 
 	authSvc := auth.New(cfg.JWTSecret, cfg.AdminPassword, cfg.TelegramBotToken)
 	st := store.New(sqlDB)
-	tg := telegram.New(cfg.TelegramBotToken, cfg.TelegramAdminID)
+	tg := telegram.New(cfg.TelegramBotToken, cfg.TelegramAdminID, cfg.TelegramSecret)
 
 	uploadDir := filepath.Join(".", "uploads")
 	_ = os.MkdirAll(uploadDir, 0o755)
@@ -117,8 +117,11 @@ func main() {
 		go func() {
 			if err := tg.SetWebhook(webhook); err != nil {
 				log.Printf("telegram setWebhook: %v", err)
-			} else if tg.Enabled() {
-				_ = tg.SendToAdmin("ATELIER bot ulandi ✅\nBuyurtmalar shu yerga keladi.")
+				return
+			}
+			tg.SetCommands()
+			if tg.Enabled() {
+				_ = tg.SendToAdmin("🤖 <b>ATELIER bot ulandi</b>\nYangi buyurtmalar shu yerga keladi. Buyruqlar: /pending, /orders, /stats, /help")
 			}
 		}()
 	}
@@ -129,7 +132,9 @@ func main() {
 	if cfg.TelegramBotToken != "" {
 		fmt.Printf("Telegram bot: @%s\n", cfg.TelegramBotName)
 		if tg.Enabled() {
-			fmt.Printf("Telegram admin notifications → chat %d\n", tg.AdminID)
+			fmt.Printf("Telegram admins → %v\n", tg.AdminIDs)
+		} else {
+			fmt.Printf("Telegram admins: none (set TELEGRAM_ADMIN_ID; send /whoami to the bot to find your id)\n")
 		}
 		if cfg.PublicURL != "" {
 			fmt.Printf("Telegram webhook → %s/api/telegram/webhook\n", cfg.PublicURL)

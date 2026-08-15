@@ -430,7 +430,7 @@ func (a *API) CreateOrder(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	go a.Telegram.NotifyNewOrder(order)
+	go a.Telegram.NotifyNewOrder(order, zone.Name.UzLatn, a.SiteURL)
 	go a.Telegram.NotifyCustomerNewOrder(a.customerChatID(order), order, a.SiteURL)
 	// The customer's own view doesn't need their Telegram identity echoed back.
 	order.Customer = nil
@@ -602,62 +602,210 @@ func (a *API) Upload(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, res)
 }
 
-// TelegramWebhook: login deep-links for any user; admin-only for orders/commands.
+// TelegramWebhook receives bot updates. Login deep-links, /start, /whoami and
+// /buyurtmalarim work for everyone; order management is admin-only.
 func (a *API) TelegramWebhook(w http.ResponseWriter, r *http.Request) {
-	var update telegram.Update
-	if err := json.NewDecoder(r.Body).Decode(&update); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid json")
-		return
-	}
-
-	if update.CallbackQuery != nil {
-		a.handleAdminCallback(update.CallbackQuery)
-		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
-		return
-	}
-
-	if update.Message == nil || update.Message.From == nil {
-		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
-		return
-	}
-
-	from := update.Message.From
-	text := strings.TrimSpace(update.Message.Text)
-	chatID := from.ID
-	if update.Message.Chat != nil {
-		chatID = update.Message.Chat.ID
-	}
-
-	// Website login: /start lg_<nonce> — allowed for every user
-	if strings.HasPrefix(text, "/start lg_") {
-		nonce := strings.TrimSpace(strings.TrimPrefix(text, "/start lg_"))
-		a.completeBotLogin(chatID, from, nonce)
-		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
-		return
-	}
-
-	isAdmin := a.Telegram != nil && a.Telegram.IsAdmin(from.ID)
-	if !isAdmin {
-		// Non-admin, non-login traffic — ignore (no reply).
+	if a.Telegram == nil || !a.Telegram.Configured() {
 		writeJSON(w, http.StatusOK, map[string]bool{"ok": true, "ignored": true})
 		return
 	}
-
-	switch {
-	case text == "/start", strings.HasPrefix(text, "/start "):
-		_ = a.Telegram.SendToAdmin(
-			"ATELIER admin bot tayyor ✅\nYangi buyurtmalar shu chatga keladi.\nTugmalar orqali statusni o‘zgartiring.",
-		)
-	case text == "/help":
-		_ = a.Telegram.SendToAdmin(
-			"Buyruqlar:\n/start — status\n/help — yordam\n\nBuyurtma tugmalari faqat sizga yuboriladi.",
-		)
-	default:
-		_ = a.Telegram.SendToAdmin(
-			"Buyurtma bildirishnomalari avtomatik keladi. /help",
-		)
+	if !a.Telegram.VerifyWebhook(r) {
+		writeError(w, http.StatusUnauthorized, "bad webhook secret")
+		return
 	}
-	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+	var update telegram.Update
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&update); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid json")
+		return
+	}
+	// Always answer 200 quickly; Telegram retries otherwise.
+	defer writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+
+	if update.CallbackQuery != nil {
+		a.handleAdminCallback(update.CallbackQuery)
+		return
+	}
+	msg := update.Message
+	if msg == nil || msg.From == nil {
+		return
+	}
+	from := msg.From
+	chatID := from.ID
+	if msg.Chat != nil {
+		chatID = msg.Chat.ID
+	}
+	text := strings.TrimSpace(msg.Text)
+	cmd, arg := splitCommand(text)
+
+	// Website login: /start lg_<nonce> — allowed for every user.
+	if cmd == "/start" && strings.HasPrefix(arg, "lg_") {
+		a.completeBotLogin(chatID, from, strings.TrimPrefix(arg, "lg_"))
+		return
+	}
+
+	// Commands available to everyone.
+	switch cmd {
+	case "/whoami", "/id":
+		_ = a.Telegram.SendToChat(chatID, fmt.Sprintf(
+			"🆔 Sizning Telegram ID: <code>%d</code>\n(Admin qilish uchun TELEGRAM_ADMIN_ID ga shu raqamni yozing.)", from.ID))
+		return
+	case "/buyurtmalarim", "/myorders":
+		a.replyMyOrders(chatID, from)
+		return
+	}
+
+	if a.Telegram.IsAdmin(from.ID) {
+		a.handleAdminCommand(chatID, cmd, arg)
+		return
+	}
+
+	// Customers: a friendly /start, everything else gets a short pointer.
+	site := strings.TrimRight(a.SiteURL, "/")
+	if cmd == "/start" {
+		_ = a.Telegram.SendToChat(chatID,
+			"👋 <b>ATELIER</b> — kiyim bozori.\n\n"+
+				"Saytdan buyurtma bering, holatini shu yerda kuzating: /buyurtmalarim\n"+
+				"Saytga kirish uchun sahifadagi «Telegram orqali kirish» tugmasini bosing.\n\n"+site)
+		return
+	}
+	_ = a.Telegram.SendToChat(chatID, "Buyurtmalaringiz: /buyurtmalarim\nSayt: "+site)
+}
+
+func splitCommand(text string) (cmd, arg string) {
+	if !strings.HasPrefix(text, "/") {
+		return "", text
+	}
+	parts := strings.SplitN(text, " ", 2)
+	cmd = strings.ToLower(parts[0])
+	if i := strings.Index(cmd, "@"); i > 0 { // "/orders@BotName"
+		cmd = cmd[:i]
+	}
+	if len(parts) > 1 {
+		arg = strings.TrimSpace(parts[1])
+	}
+	return cmd, arg
+}
+
+func (a *API) adminHelp() string {
+	return "🛠 <b>ATELIER admin bot</b>\n\n" +
+		"/pending — kutilayotgan buyurtmalar (tugmalar bilan)\n" +
+		"/orders — oxirgi 10 ta buyurtma\n" +
+		"/order 873000 — bitta buyurtma (ID yoki oxirgi 6 belgi)\n" +
+		"/stats — statistika\n" +
+		"/whoami — Telegram ID\n\n" +
+		"Yangi buyurtmalar avtomatik keladi; holatni tugmalar orqali oʻzgartiring — mijozga xabar boradi."
+}
+
+func (a *API) handleAdminCommand(chatID int64, cmd, arg string) {
+	switch cmd {
+	case "/start", "/help":
+		_ = a.Telegram.SendToChat(chatID, a.adminHelp())
+
+	case "/stats":
+		st, err := a.Store.OrderStats()
+		if err != nil {
+			_ = a.Telegram.SendToChat(chatID, "Xato: "+err.Error())
+			return
+		}
+		_ = a.Telegram.SendToChat(chatID, telegram.StatsMessage(st))
+
+	case "/pending", "/kutilmoqda":
+		page, err := a.Store.ListAllOrders(models.OrderFilters{Status: "pending", Limit: 10})
+		if err != nil {
+			_ = a.Telegram.SendToChat(chatID, "Xato: "+err.Error())
+			return
+		}
+		if len(page.Orders) == 0 {
+			_ = a.Telegram.SendToChat(chatID, "✅ Kutilayotgan buyurtma yoʻq.")
+			return
+		}
+		for i := range page.Orders {
+			o := &page.Orders[i]
+			_ = a.Telegram.SendToAdminChat(chatID, telegram.OrderMessage(o, a.zoneName(o)), telegram.OrderKeyboard(o, a.SiteURL))
+		}
+		if page.Total > len(page.Orders) {
+			_ = a.Telegram.SendToChat(chatID, fmt.Sprintf("… yana %d ta. Panelda: %s/admin/orders?status=pending",
+				page.Total-len(page.Orders), strings.TrimRight(a.SiteURL, "/")))
+		}
+
+	case "/orders", "/buyurtmalar":
+		page, err := a.Store.ListAllOrders(models.OrderFilters{Limit: 10})
+		if err != nil {
+			_ = a.Telegram.SendToChat(chatID, "Xato: "+err.Error())
+			return
+		}
+		if len(page.Orders) == 0 {
+			_ = a.Telegram.SendToChat(chatID, "Hozircha buyurtma yoʻq.")
+			return
+		}
+		var b strings.Builder
+		fmt.Fprintf(&b, "🧾 <b>Oxirgi buyurtmalar</b> (jami %d)\n\n", page.Total)
+		for i := range page.Orders {
+			b.WriteString(telegram.OrderLine(&page.Orders[i]))
+			b.WriteString("\n")
+		}
+		b.WriteString("\nBittasini ochish: /order 873000")
+		_ = a.Telegram.SendToChat(chatID, b.String())
+
+	case "/order", "/buyurtma":
+		if arg == "" {
+			_ = a.Telegram.SendToChat(chatID, "Foydalanish: /order 873000 (ID yoki oxirgi 6 belgi)")
+			return
+		}
+		o, err := a.Store.GetOrderByShortID(arg)
+		if err != nil {
+			_ = a.Telegram.SendToChat(chatID, "Xato: "+err.Error())
+			return
+		}
+		if o == nil {
+			_ = a.Telegram.SendToChat(chatID, "Buyurtma topilmadi: "+arg)
+			return
+		}
+		_ = a.Telegram.SendToAdminChat(chatID, telegram.OrderMessage(o, a.zoneName(o)), telegram.OrderKeyboard(o, a.SiteURL))
+
+	default:
+		_ = a.Telegram.SendToChat(chatID, a.adminHelp())
+	}
+}
+
+// replyMyOrders lists the sender's own orders (customers and admins alike).
+func (a *API) replyMyOrders(chatID int64, from *telegram.User) {
+	user, err := a.Store.GetUserByTelegram(strconv.FormatInt(from.ID, 10))
+	if err != nil || user == nil {
+		_ = a.Telegram.SendToChat(chatID, "Siz hali saytga kirmagansiz. Saytdagi «Telegram orqali kirish» tugmasini bosing: "+
+			strings.TrimRight(a.SiteURL, "/")+"/login")
+		return
+	}
+	orders, err := a.Store.ListOrders(user.ID)
+	if err != nil {
+		_ = a.Telegram.SendToChat(chatID, "Xato: "+err.Error())
+		return
+	}
+	if len(orders) == 0 {
+		_ = a.Telegram.SendToChat(chatID, "Sizda hali buyurtma yoʻq. "+strings.TrimRight(a.SiteURL, "/"))
+		return
+	}
+	var b strings.Builder
+	b.WriteString("🧾 <b>Buyurtmalaringiz</b>\n\n")
+	for i := range orders {
+		if i >= 5 {
+			break
+		}
+		o := &orders[i]
+		fmt.Fprintf(&b, "%s\n", telegram.OrderLine(o))
+	}
+	b.WriteString("\nBatafsil: " + strings.TrimRight(a.SiteURL, "/") + "/orders")
+	_ = a.Telegram.SendToChat(chatID, b.String())
+}
+
+func (a *API) zoneName(o *models.Order) string {
+	if o == nil {
+		return ""
+	}
+	if z, err := a.Store.GetZone(o.Address.ZoneID); err == nil && z != nil {
+		return z.Name.UzLatn
+	}
+	return ""
 }
 
 func (a *API) completeBotLogin(chatID int64, from *telegram.User, nonce string) {
@@ -665,7 +813,10 @@ func (a *API) completeBotLogin(chatID int64, from *telegram.User, nonce string) 
 		return
 	}
 	tgID := strconv.FormatInt(from.ID, 10)
-	name := strings.TrimSpace(from.FirstName)
+	name := strings.TrimSpace(strings.TrimSpace(from.FirstName + " " + from.LastName))
+	if name == "" {
+		name = "Telegram user"
+	}
 	user, err := a.Store.GetUserByTelegram(tgID)
 	if err != nil {
 		_ = a.Telegram.SendToChat(chatID, "Xato: "+err.Error())
@@ -692,42 +843,41 @@ func (a *API) completeBotLogin(chatID int64, from *telegram.User, nonce string) 
 		return
 	}
 	if err := a.Store.CompleteLoginSession(nonce, token, *user); err != nil {
-		_ = a.Telegram.SendToChat(chatID, "Sessiya topilmadi yoki muddati o‘tgan. Saytdan qayta urinib ko‘ring.")
+		_ = a.Telegram.SendToChat(chatID, "Sessiya topilmadi yoki muddati oʻtgan. Saytdan qayta urinib koʻring.")
 		return
 	}
-	site := a.SiteURL
-	if site == "" {
-		site = "https://atelier-delta-ten.vercel.app"
-	}
-	_ = a.Telegram.SendToChat(chatID, "✅ Kirish muvaffaqiyatli!\nSaytga qayting — akkauntingiz ochiladi.\n\n"+site+"/account")
+	site := strings.TrimRight(a.SiteURL, "/")
+	_ = a.Telegram.SendToChat(chatID, "✅ <b>Kirish muvaffaqiyatli!</b>\nSaytga qayting — akkauntingiz ochiladi.\n\n"+site+"/account")
 }
 
+// handleAdminCallback processes inline status buttons. The message is
+// re-rendered with the new status and the next set of actions.
 func (a *API) handleAdminCallback(cb *telegram.CallbackQuery) {
 	if cb == nil || cb.From == nil || a.Telegram == nil {
 		return
 	}
 	if !a.Telegram.IsAdmin(cb.From.ID) {
-		_ = a.Telegram.AnswerCallback(cb.ID, "Ruxsat yo‘q")
+		_ = a.Telegram.AnswerCallback(cb.ID, "Ruxsat yoʻq")
 		return
 	}
 	orderID, status, ok := telegram.ParseOrderCallback(cb.Data)
-	if !ok {
-		_ = a.Telegram.AnswerCallback(cb.ID, "Noto‘g‘ri ma’lumot")
-		return
-	}
-	if status == "pending" || !models.ValidOrderStatus(status) {
-		_ = a.Telegram.AnswerCallback(cb.ID, "Noto‘g‘ri status")
+	if !ok || !models.ValidOrderStatus(status) {
+		_ = a.Telegram.AnswerCallback(cb.ID, "Notoʻgʻri maʼlumot")
 		return
 	}
 	order, err := a.setOrderStatus(orderID, status)
+	if err == sql.ErrNoRows {
+		_ = a.Telegram.AnswerCallback(cb.ID, "Buyurtma topilmadi")
+		return
+	}
 	if err != nil {
 		_ = a.Telegram.AnswerCallback(cb.ID, "Xato: "+err.Error())
 		return
 	}
-	_ = a.Telegram.AnswerCallback(cb.ID, "Status: "+telegram.StatusLabel(status))
+	_ = a.Telegram.AnswerCallback(cb.ID, "✓ "+telegram.StatusLabel(status))
 	if order != nil && cb.Message != nil && cb.Message.Chat != nil {
-		text := telegram.FormatOrderMessage(order)
-		_ = a.Telegram.EditMessage(cb.Message.Chat.ID, cb.Message.MessageID, text, nil)
+		_ = a.Telegram.EditMessage(cb.Message.Chat.ID, cb.Message.MessageID,
+			telegram.OrderMessage(order, a.zoneName(order)), telegram.OrderKeyboard(order, a.SiteURL))
 	}
 }
 
